@@ -959,6 +959,8 @@ impl VsCodeSettings {
                 .map(FontSize::from),
             font_weight: None,
             keep_selection_on_copy: None,
+            tmux_control_mode: None,
+            tmux_active_pane_border_width: None,
             open_links_in_mouse_mode: None,
             line_height: self
                 .read_f32("terminal.integrated.lineHeight")

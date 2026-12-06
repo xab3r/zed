@@ -277,6 +277,10 @@ pub fn theme_colors_refinement(
         .panel_background
         .as_ref()
         .and_then(|color| try_parse_color(color).ok());
+    let border_selected = this
+        .border_selected
+        .as_ref()
+        .and_then(|color| try_parse_color(color).ok());
     let search_match_background = this
         .search_match_background
         .as_ref()
@@ -319,10 +323,7 @@ pub fn theme_colors_refinement(
             .border_focused
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
-        border_selected: this
-            .border_selected
-            .as_ref()
-            .and_then(|color| try_parse_color(color).ok()),
+        border_selected,
         border_transparent: this
             .border_transparent
             .as_ref()
@@ -757,6 +758,11 @@ pub fn theme_colors_refinement(
             .terminal_ansi_dim_white
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
+        terminal_tmux_active_pane_border_color: this
+            .terminal_tmux_active_pane_border_color
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok())
+            .or(border_selected),
         link_text_hover: this
             .link_text_hover
             .as_ref()

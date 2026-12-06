@@ -3,6 +3,7 @@ pub mod terminal_element;
 pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
+mod tmux_view;
 
 use agent_settings::AgentSettings;
 use editor::{
@@ -42,6 +43,7 @@ use terminal_element::TerminalElement;
 use terminal_panel::TerminalPanel;
 use terminal_path_like_target::{hover_path_like_target, open_path_like_target};
 use terminal_scrollbar::TerminalScrollHandle;
+use tmux_view::{TmuxView, TmuxViewEvent};
 use ui::{
     ContextMenu, Divider, ScrollAxes, Scrollbars, Tooltip, WithScrollbar,
     prelude::*,
@@ -66,6 +68,8 @@ struct ImeState {
 }
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const TMUX_DETACH_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const TMUX_DETACH_POLL_COUNT: usize = 20;
 
 /// Sends the specified text directly to the terminal.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Action)]
@@ -141,6 +145,11 @@ pub struct TerminalView {
     self_handle: WeakEntity<Self>,
     rename_editor: Option<Entity<Editor>>,
     rename_editor_subscription: Option<Subscription>,
+    /// The view of the tmux session, while a program in the terminal runs tmux control mode.
+    tmux_view: Option<Entity<TmuxView>>,
+    tmux_view_subscription: Option<Subscription>,
+    /// True for a view that shows one pane of a tmux session inside a `TmuxView`.
+    is_tmux_pane: bool,
     _subscriptions: Vec<Subscription>,
     _terminal_subscriptions: Vec<Subscription>,
 }
@@ -251,9 +260,10 @@ impl TerminalView {
             focus_out,
             cx.observe(&blink_manager, |_, _, cx| cx.notify()),
             cx.observe_global::<SettingsStore>(Self::settings_changed),
+            cx.on_release(Self::detach_tmux_session),
         ];
 
-        Self {
+        let mut this = Self {
             terminal,
             workspace: workspace_handle,
             project,
@@ -279,9 +289,122 @@ impl TerminalView {
             self_handle: cx.entity().downgrade(),
             rename_editor: None,
             rename_editor_subscription: None,
+            tmux_view: None,
+            tmux_view_subscription: None,
+            is_tmux_pane: false,
             _subscriptions: subscriptions,
             _terminal_subscriptions: terminal_subscriptions,
+        };
+        this.tmux_session_changed(window, cx);
+        this
+    }
+
+    /// Marks this view as one pane of a tmux session. Its keys then match the
+    /// `Terminal && Tmux` context.
+    pub(crate) fn set_tmux_pane(&mut self, cx: &mut Context<Self>) {
+        self.is_tmux_pane = true;
+        // The workspace actions of the context menu act on the Zed tab, which
+        // holds the whole tmux session and not only this pane.
+        self.show_workspace_actions = Some(false);
+        cx.notify();
+    }
+
+    /// The tmux view, when tmux has a session for this terminal.
+    fn attached_tmux_view(&self, cx: &App) -> Option<Entity<TmuxView>> {
+        self.tmux_view
+            .clone()
+            .filter(|tmux_view| tmux_view.read(cx).is_attached(cx))
+    }
+
+    /// The terminal that the search of this tab uses.
+    fn search_terminal(&self, cx: &App) -> Entity<Terminal> {
+        self.attached_tmux_view(cx)
+            .and_then(|tmux_view| tmux_view.read(cx).active_pane_terminal(cx))
+            .unwrap_or_else(|| self.terminal.clone())
+    }
+
+    fn tmux_session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.terminal.read(cx).tmux_session().cloned();
+        let had_focus = self.focus_handle.contains_focused(window, cx);
+        match session {
+            Some(session) => {
+                let tmux_view = cx.new(|cx| {
+                    TmuxView::new(
+                        session,
+                        self.terminal.clone(),
+                        self.focus_handle.clone(),
+                        self.workspace.clone(),
+                        self.project.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                self.tmux_view_subscription = Some(cx.subscribe(
+                    &tmux_view,
+                    |_, _, event: &TmuxViewEvent, cx| match event {
+                        TmuxViewEvent::ActivePaneWakeup => {
+                            cx.emit(SearchEvent::MatchesInvalidated);
+                        }
+                        TmuxViewEvent::ActivePaneChanged => {
+                            cx.emit(SearchEvent::MatchesInvalidated);
+                            cx.emit(SearchEvent::ActiveMatchChanged);
+                        }
+                        TmuxViewEvent::TitleChanged => {
+                            cx.emit(ItemEvent::UpdateTab);
+                            cx.notify();
+                        }
+                    },
+                ));
+                if had_focus {
+                    tmux_view.update(cx, |tmux_view, cx| {
+                        tmux_view.focus_active_pane(window, cx);
+                    });
+                }
+                // The search of the tab now uses the panes. Highlights from
+                // an earlier search would stay on this terminal until detach.
+                self.terminal
+                    .update(cx, |terminal, _| terminal.matches.clear());
+                self.tmux_view = Some(tmux_view);
+            }
+            None => {
+                if self.tmux_view.take().is_none() {
+                    return;
+                }
+                self.tmux_view_subscription = None;
+                // The pane views are gone, and one of them had the focus.
+                if had_focus {
+                    window.focus(&self.focus_handle, cx);
+                }
+            }
         }
+        cx.emit(ItemEvent::UpdateTab);
+        cx.emit(SearchEvent::MatchesInvalidated);
+        cx.notify();
+    }
+
+    /// Detaches from the tmux session when the tab closes. The session continues on the server.
+    fn detach_tmux_session(&mut self, cx: &mut App) {
+        let Some(session) = self.terminal.read(cx).tmux_session().cloned() else {
+            return;
+        };
+        session.read(cx).detach();
+        // The drop of the terminal closes the PTY, and a write that is still
+        // in the queue then is lost. This keeps the terminal until tmux
+        // confirms the exit, with a limit for a tmux that does not answer.
+        let terminal = self.terminal.clone();
+        cx.spawn(async move |cx| {
+            for _ in 0..TMUX_DETACH_POLL_COUNT {
+                cx.background_executor()
+                    .timer(TMUX_DETACH_POLL_INTERVAL)
+                    .await;
+                let detached =
+                    terminal.read_with(cx, |terminal, _| terminal.tmux_session().is_none());
+                if detached {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Enable 'embedded' mode where the terminal displays the full content with an optional limit of lines.
@@ -1013,6 +1136,9 @@ impl TerminalView {
     fn dispatch_context(&self, cx: &App) -> KeyContext {
         let mut dispatch_context = KeyContext::new_with_defaults(cx.platform_info().os);
         dispatch_context.add("Terminal");
+        if self.is_tmux_pane {
+            dispatch_context.add("Tmux");
+        }
 
         if self.terminal.read(cx).vi_mode_enabled() {
             dispatch_context.add("vi_mode");
@@ -1261,6 +1387,7 @@ fn subscribe_for_terminal_events(
                 },
                 Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
                 Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
+                Event::TmuxSessionChanged => terminal_view.tmux_session_changed(window, cx),
                 Event::SelectionsChanged => {
                     window.invalidate_character_coordinates();
                     cx.emit(SearchEvent::ActiveMatchChanged)
@@ -1337,6 +1464,17 @@ impl TerminalView {
     }
 
     fn focus_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tmux_view) = self.attached_tmux_view(cx) {
+            // Only when the tab itself got the focus: a click in a pane puts
+            // the focus in that pane, and that choice must stay.
+            if self.focus_handle.is_focused(window) {
+                tmux_view.update(cx, |tmux_view, cx| {
+                    tmux_view.focus_active_pane(window, cx);
+                });
+            }
+            return;
+        }
+
         self.terminal.update(cx, |terminal, _| {
             terminal.set_cursor_shape(self.cursor_shape);
             if !self.read_only {
@@ -1372,6 +1510,18 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // No key context and no key handlers here: in tmux control mode the
+        // keys belong to the pane views, and tmux would read keys that reach
+        // the PTY of this terminal as commands.
+        if let Some(tmux_view) = self.attached_tmux_view(cx) {
+            return div()
+                .id("terminal-view")
+                .size_full()
+                .track_focus(&self.focus_handle)
+                .child(tmux_view)
+                .into_any_element();
+        }
+
         // TODO: this should be moved out of render
         self.scroll_handle.update(self.terminal.read(cx));
 
@@ -1420,6 +1570,15 @@ impl Render for TerminalView {
             .on_action(cx.listener(TerminalView::select_all))
             .on_action(cx.listener(TerminalView::rerun_task))
             .on_action(cx.listener(TerminalView::rename_terminal))
+            // Control mode started, but tmux has no session yet. The terminal
+            // then accepts no keys, so the way out must be available here.
+            .when(self.tmux_view.is_some(), |this| {
+                this.on_action(cx.listener(|this, _: &tmux_view::ForceQuit, _, cx| {
+                    this.terminal.update(cx, |terminal, cx| {
+                        terminal.force_end_tmux_control_mode(cx);
+                    });
+                }))
+            })
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1479,14 +1638,21 @@ impl Render for TerminalView {
                     )
                     .when(content_mode.is_scrollable(), |div| {
                         let colors = cx.theme().colors();
-                        div.custom_scrollbars(
+                        let scrollbars =
                             Scrollbars::for_settings::<TerminalScrollbarSettingsWrapper>()
-                                .show_along(ScrollAxes::Vertical)
-                                .with_stable_track_along(
-                                    ScrollAxes::Vertical,
-                                    colors.editor_background,
-                                )
-                                .tracked_scroll_handle(&self.scroll_handle),
+                                .show_along(ScrollAxes::Vertical);
+                        // tmux gives a pane a width in cells. A reserved
+                        // scrollbar track would take pixels from that grid.
+                        let scrollbars = if self.is_tmux_pane {
+                            scrollbars
+                        } else {
+                            scrollbars.with_stable_track_along(
+                                ScrollAxes::Vertical,
+                                colors.editor_background,
+                            )
+                        };
+                        div.custom_scrollbars(
+                            scrollbars.tracked_scroll_handle(&self.scroll_handle),
                             window,
                             cx,
                         )
@@ -1501,6 +1667,7 @@ impl Render for TerminalView {
                 )
                 .with_priority(1)
             }))
+            .into_any_element()
     }
 }
 
@@ -1530,11 +1697,16 @@ impl Item for TerminalView {
 
     fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
         let terminal = self.terminal().read(cx);
+        let tmux_view = self.attached_tmux_view(cx);
         let title = self
             .custom_title
             .as_ref()
             .filter(|title| !title.trim().is_empty())
             .cloned()
+            .or_else(|| {
+                let title = tmux_view.as_ref()?.read(cx).title(cx);
+                (!title.is_empty()).then_some(title)
+            })
             .unwrap_or_else(|| terminal.title(true));
 
         let (icon, icon_color, rerun_button) = match terminal.task() {
@@ -1559,6 +1731,7 @@ impl Item for TerminalView {
                     }
                 }
             },
+            None if tmux_view.is_some() => (IconName::Tmux, Color::Muted, None),
             None => (IconName::Terminal, Color::Muted, None),
         };
 
@@ -2041,7 +2214,8 @@ impl SearchableItem for TerminalView {
 
     /// Clear stored matches
     fn clear_matches(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.terminal().update(cx, |term, _| term.matches.clear())
+        self.search_terminal(cx)
+            .update(cx, |term, _| term.matches.clear())
     }
 
     /// Store matches returned from find_matches somewhere for rendering
@@ -2053,7 +2227,7 @@ impl SearchableItem for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.terminal()
+        self.search_terminal(cx)
             .update(cx, |term, _| term.matches = matches.to_vec())
     }
 
@@ -2064,7 +2238,7 @@ impl SearchableItem for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        self.terminal()
+        self.search_terminal(cx)
             .read(cx)
             .selection_text()
             .unwrap_or_default()
@@ -2080,7 +2254,7 @@ impl SearchableItem for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.terminal()
+        self.search_terminal(cx)
             .update(cx, |term, _| term.activate_match(index));
         cx.notify();
     }
@@ -2093,7 +2267,7 @@ impl SearchableItem for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.terminal()
+        self.search_terminal(cx)
             .update(cx, |term, _| term.select_matches(matches));
         cx.notify();
     }
@@ -2106,7 +2280,7 @@ impl SearchableItem for TerminalView {
         cx: &mut Context<Self>,
     ) -> Task<Vec<Self::Match>> {
         if let Some(s) = regex_search_for_query(&query) {
-            self.terminal()
+            self.search_terminal(cx)
                 .update(cx, |term, cx| term.find_matches(s, cx))
         } else {
             Task::ready(vec![])
@@ -2127,7 +2301,7 @@ impl SearchableItem for TerminalView {
         // report None, no matter the state of the terminal
 
         if !matches.is_empty() {
-            if let Some(selection_head) = self.terminal().read(cx).selection_head {
+            if let Some(selection_head) = self.search_terminal(cx).read(cx).selection_head {
                 // If selection head is contained in a match. Return that match
                 match direction {
                     Direction::Prev => {

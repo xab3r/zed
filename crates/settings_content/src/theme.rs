@@ -1060,6 +1060,10 @@ pub struct ThemeColorsContent {
     #[serde(rename = "terminal.ansi.dim_white")]
     pub terminal_ansi_dim_white: Option<ThemeColor>,
 
+    /// Border color of the active pane in a terminal in tmux control mode.
+    #[serde(rename = "terminal.tmux_active_pane_border_color")]
+    pub terminal_tmux_active_pane_border_color: Option<ThemeColor>,
+
     #[serde(rename = "link_text.hover")]
     pub link_text_hover: Option<ThemeColor>,
 

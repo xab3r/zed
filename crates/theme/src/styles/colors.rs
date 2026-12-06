@@ -319,6 +319,8 @@ pub struct ThemeColors {
     pub terminal_ansi_bright_white: Hsla,
     /// Dim white ANSI terminal color.
     pub terminal_ansi_dim_white: Hsla,
+    /// Border color of the active pane in a terminal in tmux control mode.
+    pub terminal_tmux_active_pane_border_color: Hsla,
 
     /// Represents a link text hover color.
     pub link_text_hover: Hsla,
@@ -453,6 +455,7 @@ pub enum ThemeColorField {
     TerminalAnsiWhite,
     TerminalAnsiBrightWhite,
     TerminalAnsiDimWhite,
+    TerminalTmuxActivePaneBorderColor,
     LinkTextHover,
     VersionControlAdded,
     VersionControlDeleted,
@@ -590,6 +593,9 @@ impl ThemeColors {
             ThemeColorField::TerminalAnsiWhite => self.terminal_ansi_white,
             ThemeColorField::TerminalAnsiBrightWhite => self.terminal_ansi_bright_white,
             ThemeColorField::TerminalAnsiDimWhite => self.terminal_ansi_dim_white,
+            ThemeColorField::TerminalTmuxActivePaneBorderColor => {
+                self.terminal_tmux_active_pane_border_color
+            }
             ThemeColorField::LinkTextHover => self.link_text_hover,
             ThemeColorField::VersionControlAdded => self.version_control_added,
             ThemeColorField::VersionControlDeleted => self.version_control_deleted,
