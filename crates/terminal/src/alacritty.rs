@@ -2,12 +2,21 @@
 use std::num::NonZeroU32;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::{borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow,
+    io,
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 mod hyperlinks;
 
 use alacritty_terminal::{
-    event::{Event as AlacTermEvent, EventListener, Notify, WindowSize},
+    event::{Event as AlacTermEvent, EventListener, Notify, OnResize, WindowSize},
     event_loop::{EventLoop, Msg, Notifier},
     grid::{Dimensions, Grid, GridIterator, Row, Scroll as AlacScroll},
     index::{Boundary, Column, Direction as AlacDirection, Line, Point as AlacPoint},
@@ -21,7 +30,7 @@ use alacritty_terminal::{
         cell::{Cell as AlacCell, Flags, Hyperlink as AlacHyperlink},
         search::{Match, RegexIter, RegexSearch},
     },
-    tty,
+    tty::{self, ChildEvent, EventedPty, EventedReadWrite},
     vi_mode::{ViModeCursor, ViMotion as AlacViMotion},
     vte::ansi::{
         ClearMode, CursorShape as AlacCursorShape, CursorStyle as AlacCursorStyle,
@@ -30,6 +39,7 @@ use alacritty_terminal::{
 };
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::UnboundedSender;
+use polling::{Event as PollEvent, PollMode, Poller};
 use util::paths::PathStyle;
 use vte::ansi::{Handler, Processor, Rgb, StdSyncHandler};
 #[cfg(target_os = "windows")]
@@ -42,6 +52,7 @@ use crate::{
     ViMotion,
     pty_info::ProcessIdGetter,
     terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape},
+    tmux::{ControlModeFilter, StreamEvent},
 };
 
 pub(super) use hyperlinks::{HyperlinkMatch, RegexSearches};
@@ -87,6 +98,14 @@ impl From<&AlacrittyPty> for ProcessIdGetter {
 
 pub(super) struct PtySender {
     notifier: Notifier,
+}
+
+impl Clone for PtySender {
+    fn clone(&self) -> Self {
+        Self {
+            notifier: Notifier(self.notifier.0.clone()),
+        }
+    }
 }
 
 impl PtySender {
@@ -216,24 +235,181 @@ pub(super) fn spawn_event_loop(
     events_tx: UnboundedSender<PtyEvent>,
     pty: AlacrittyPty,
     drain_on_exit: bool,
+    control_mode: Option<ControlModeLink>,
 ) -> Result<PtySender> {
-    let event_loop = EventLoop::new(
-        term,
-        ZedListener {
-            sender: events_tx,
-            generation: 0,
-        },
-        pty,
-        drain_on_exit,
-        false,
-    )
-    .context("failed to create event loop")?;
-    let pty_tx = event_loop.channel();
-    let _io_thread = event_loop.spawn();
+    let listener = ZedListener {
+        sender: events_tx,
+        generation: 0,
+    };
+    let pty_tx = match control_mode {
+        Some(link) => {
+            let event_loop = EventLoop::new(
+                term,
+                listener,
+                ControlModePty::new(pty, link),
+                drain_on_exit,
+                false,
+            )
+            .context("failed to create event loop")?;
+            let pty_tx = event_loop.channel();
+            let _io_thread = event_loop.spawn();
+            pty_tx
+        }
+        None => {
+            let event_loop = EventLoop::new(term, listener, pty, drain_on_exit, false)
+                .context("failed to create event loop")?;
+            let pty_tx = event_loop.channel();
+            let _io_thread = event_loop.spawn();
+            pty_tx
+        }
+    };
 
     Ok(PtySender {
         notifier: Notifier(pty_tx),
     })
+}
+
+/// The state that the PTY reader thread shares with the terminal for tmux control mode.
+#[derive(Clone)]
+pub(super) struct ControlModeLink {
+    /// True while the PTY carries a tmux control stream. Only the tmux gateway
+    /// writes to the PTY then, because tmux reads each input line as a command.
+    pub(super) active: Arc<AtomicBool>,
+    pub(super) force_end: Arc<AtomicBool>,
+    /// A bounded queue: when the gateway is behind, the reader thread waits
+    /// here and the PTY fills. tmux then sees that this client is behind and
+    /// pauses the panes, and it does not keep the output in memory.
+    pub(super) stream_tx: async_channel::Sender<StreamEvent>,
+}
+
+/// After this many reads without terminal output, the reader goes back to the
+/// event loop, so that a long control stream does not delay PTY writes.
+const MAX_CONTROL_MODE_READS: usize = 32;
+
+/// A PTY that removes the tmux control stream from the bytes that the event loop reads.
+struct ControlModePty<P> {
+    pty: P,
+    link: ControlModeLink,
+    filter: ControlModeFilter,
+    passthrough: Vec<u8>,
+    events: Vec<StreamEvent>,
+}
+
+impl<P> ControlModePty<P> {
+    fn new(pty: P, link: ControlModeLink) -> Self {
+        Self {
+            pty,
+            link,
+            filter: ControlModeFilter::new(),
+            passthrough: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    fn publish(&mut self) {
+        self.link
+            .active
+            .store(self.filter.is_active(), Ordering::Release);
+        for event in self.events.drain(..) {
+            // The receiver is gone when the terminal is dropped.
+            self.link.stream_tx.send_blocking(event).ok();
+        }
+    }
+
+    fn take_passthrough(&mut self, buffer: &mut [u8]) -> Option<usize> {
+        if self.passthrough.is_empty() {
+            return None;
+        }
+        let count = self.passthrough.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&self.passthrough[..count]);
+        self.passthrough.drain(..count);
+        Some(count)
+    }
+}
+
+impl<P: EventedReadWrite> io::Read for ControlModePty<P> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        for _ in 0..MAX_CONTROL_MODE_READS {
+            if let Some(count) = self.take_passthrough(buffer) {
+                return Ok(count);
+            }
+
+            if self.link.force_end.swap(false, Ordering::AcqRel) {
+                self.filter
+                    .force_end(&mut self.passthrough, &mut self.events);
+                self.publish();
+                continue;
+            }
+
+            let count = self.pty.reader().read(buffer)?;
+            if count == 0 {
+                return Ok(0);
+            }
+            let input = &buffer[..count];
+            if self.filter.is_idle() && !input.contains(&0x1b) {
+                return Ok(count);
+            }
+            self.filter
+                .push(input, &mut self.passthrough, &mut self.events);
+            self.publish();
+        }
+
+        // The last pass can leave terminal bytes. Without this, they would
+        // wait until the PTY has new data.
+        if let Some(count) = self.take_passthrough(buffer) {
+            return Ok(count);
+        }
+        // The event loop polls in level mode, so it calls again while the PTY has data.
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+impl<P: EventedReadWrite> EventedReadWrite for ControlModePty<P> {
+    type Reader = Self;
+    type Writer = P::Writer;
+
+    unsafe fn register(
+        &mut self,
+        poll: &Arc<Poller>,
+        interest: PollEvent,
+        mode: PollMode,
+    ) -> io::Result<()> {
+        // SAFETY: the caller upholds the contract of the wrapped PTY, which owns the sources.
+        unsafe { self.pty.register(poll, interest, mode) }
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &Arc<Poller>,
+        interest: PollEvent,
+        mode: PollMode,
+    ) -> io::Result<()> {
+        self.pty.reregister(poll, interest, mode)
+    }
+
+    fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
+        self.pty.deregister(poll)
+    }
+
+    fn reader(&mut self) -> &mut Self {
+        self
+    }
+
+    fn writer(&mut self) -> &mut P::Writer {
+        self.pty.writer()
+    }
+}
+
+impl<P: EventedPty> EventedPty for ControlModePty<P> {
+    fn next_child_event(&mut self) -> Option<ChildEvent> {
+        self.pty.next_child_event()
+    }
+}
+
+impl<P: OnResize> OnResize for ControlModePty<P> {
+    fn on_resize(&mut self, window_size: WindowSize) {
+        self.pty.on_resize(window_size);
+    }
 }
 
 pub(super) fn resize(term: &mut AlacrittyTerm, bounds: TerminalBounds) {

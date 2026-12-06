@@ -267,6 +267,7 @@ pub enum IconName {
     ThreadsSidebarRightOpen,
     ThumbsDown,
     ThumbsUp,
+    Tmux,
     TodoComplete,
     TodoPending,
     TodoProgress,

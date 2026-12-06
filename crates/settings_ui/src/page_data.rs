@@ -8021,7 +8021,7 @@ fn terminal_page() -> SettingsPage {
         ]
     }
 
-    fn behavior_settings_section() -> [SettingsPageItem; 6] {
+    fn behavior_settings_section() -> [SettingsPageItem; 7] {
         [
             SettingsPageItem::SectionHeader("Behavior Settings"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8080,6 +8080,29 @@ fn terminal_page() -> SettingsPage {
                             .terminal
                             .get_or_insert_default()
                             .keep_selection_on_copy = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Tmux Control Mode",
+                description: "Whether the terminal shows a tmux session with nested tabs and split terminals when a program starts tmux control mode (tmux -CC). Requires tmux 3.8 or later.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal.tmux_control_mode"),
+                    pick: |settings_content| {
+                        settings_content
+                            .terminal
+                            .as_ref()?
+                            .tmux_control_mode
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .terminal
+                            .get_or_insert_default()
+                            .tmux_control_mode = value;
                     },
                 }),
                 metadata: None,

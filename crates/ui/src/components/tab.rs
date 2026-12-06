@@ -93,6 +93,12 @@ impl InteractiveElement for Tab {
 
 impl StatefulInteractiveElement for Tab {}
 
+impl Styled for Tab {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        self.div.style()
+    }
+}
+
 impl Toggleable for Tab {
     fn toggle_state(mut self, selected: bool) -> Self {
         self.selected = selected;

@@ -2235,6 +2235,10 @@
     "copy_on_select": false,
     // Whether to keep the text selection after copying it to the clipboard.
     "keep_selection_on_copy": true,
+    // Whether the terminal shows a tmux session natively when a program starts
+    // tmux control mode (`tmux -CC`). The windows of the session become nested
+    // tabs and the panes become split terminals. Requires tmux 3.8 or later.
+    "tmux_control_mode": false,
     // Whether cmd-click (ctrl-click on Linux and Windows) opens hyperlinks even
     // when the terminal application has enabled mouse reporting (e.g. vim with
     // mouse=a, htop). When false, these clicks are forwarded to the application

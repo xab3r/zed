@@ -3,6 +3,8 @@ mod mappings;
 mod alacritty;
 mod pty_info;
 pub mod terminal_settings;
+pub mod tmux;
+pub mod tmux_session;
 
 #[cfg(not(windows))]
 use anyhow::Context as _;
@@ -75,6 +77,7 @@ use crate::alacritty::{
 };
 use crate::mappings::colors::to_vte_rgb;
 use crate::mappings::keys::to_esc_str;
+use crate::tmux_session::{ControlMode, TmuxPaneLink};
 
 /// Process-wide flag set by headless hosts (e.g. the eval CLI) that have no
 /// controlling TTY. In such sandboxes PTY allocation and acquiring a
@@ -671,6 +674,8 @@ pub enum Event {
     SelectionsChanged,
     NewNavigationTarget(Option<MaybeNavigationTarget>),
     Open(MaybeNavigationTarget),
+    /// tmux control mode started or ended in this terminal. See [`Terminal::tmux_session`].
+    TmuxSessionChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1078,6 +1083,8 @@ impl TerminalBuilder {
             suppress_hyperlink_throttle_once: false,
             #[cfg(any(test, feature = "test-support"))]
             pty_write_log: Default::default(),
+            control_mode: None,
+            tmux_pane: None,
         };
 
         TerminalBuilder {
@@ -1108,6 +1115,9 @@ impl TerminalBuilder {
         // allocation / acquiring a controlling terminal fails with `ENOTTY`.
         // When set, run the command as a plain subprocess instead.
         let no_pty = HeadlessTerminal::is_enabled(cx);
+        // ConPTY can change or cut the control stream, so Windows is not supported.
+        let tmux_control_mode = cfg!(unix)
+            && TerminalSettings::try_get(cx).is_some_and(|settings| settings.tmux_control_mode);
         #[cfg(not(windows))]
         let child_signal_mask = match current_child_signal_mask()
             .context("failed to capture terminal child signal mask")
@@ -1229,6 +1239,7 @@ impl TerminalBuilder {
             // When `no_pty` is set (headless hosts), run the task as a plain
             // subprocess and pump its piped output into the same emulator the
             // PTY path would feed.
+            let mut control_mode = None;
             let (terminal_type, subprocess) = if no_pty {
                 let (program, args) = match &shell_params {
                     Some(params) => (
@@ -1295,9 +1306,20 @@ impl TerminalBuilder {
 
                 let pty_info = PtyProcessInfo::new(ProcessIdGetter::from(&pty));
 
+                let control_mode_link = tmux_control_mode.then(|| {
+                    let (state, link) = ControlMode::new();
+                    control_mode = Some(state);
+                    link
+                });
+
                 //And connect them together
-                let pty_tx =
-                    spawn_event_loop(term.clone(), events_tx, pty, pty_options.drain_on_exit)?;
+                let pty_tx = spawn_event_loop(
+                    term.clone(),
+                    events_tx,
+                    pty,
+                    pty_options.drain_on_exit,
+                    control_mode_link,
+                )?;
 
                 (
                     TerminalType::Pty {
@@ -1380,6 +1402,8 @@ impl TerminalBuilder {
                 suppress_hyperlink_throttle_once: false,
                 #[cfg(any(test, feature = "test-support"))]
                 pty_write_log: Default::default(),
+                control_mode,
+                tmux_pane: None,
             };
 
             if !activation_script.is_empty() && no_task {
@@ -1476,6 +1500,7 @@ impl TerminalBuilder {
             }
             anyhow::Ok(())
         });
+        self.terminal.start_control_mode(cx);
         self.terminal
     }
 
@@ -1565,6 +1590,10 @@ pub struct Terminal {
     suppress_hyperlink_throttle_once: bool,
     #[cfg(any(test, feature = "test-support"))]
     pty_write_log: std::cell::RefCell<Vec<Vec<u8>>>,
+    /// Set for a PTY terminal when `terminal.tmux_control_mode` is on.
+    control_mode: Option<ControlMode>,
+    /// Set for a terminal that shows one pane of a tmux session.
+    tmux_pane: Option<TmuxPaneLink>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1642,6 +1671,20 @@ impl Terminal {
     }
 
     fn process_event(&mut self, event: TerminalBackendEvent, cx: &mut Context<Self>) {
+        // tmux answers terminal queries itself. An answer from this emulator
+        // too would arrive in the pane as typed text.
+        if self.tmux_pane.is_some()
+            && matches!(
+                event,
+                TerminalBackendEvent::ClipboardLoad(_)
+                    | TerminalBackendEvent::PtyWrite(_)
+                    | TerminalBackendEvent::TextAreaSizeRequest(_)
+                    | TerminalBackendEvent::ColorRequest(..)
+            )
+        {
+            return;
+        }
+
         match event {
             TerminalBackendEvent::Title(title) => {
                 // ignore default shell program title change as windows always sends those events
@@ -2168,6 +2211,10 @@ impl Terminal {
 
     ///Resize the terminal and the PTY.
     pub fn set_size(&mut self, new_bounds: TerminalBounds) {
+        let new_bounds = match &self.tmux_pane {
+            Some(pane) => pane.constrain(new_bounds),
+            None => new_bounds,
+        };
         let new_bounds = normalize_terminal_bounds(new_bounds);
 
         let old_bounds = self.last_content.terminal_bounds;
@@ -2196,6 +2243,19 @@ impl Terminal {
         let input = input.into();
         #[cfg(any(test, feature = "test-support"))]
         self.pty_write_log.borrow_mut().push(input.to_vec());
+        if let Some(pane) = &self.tmux_pane {
+            pane.send_keys(&input);
+            return;
+        }
+        // In control mode tmux reads the PTY input as commands, so only the
+        // tmux gateway writes then. Keys go to the pane terminals.
+        if self
+            .control_mode
+            .as_ref()
+            .is_some_and(|control_mode| control_mode.is_active())
+        {
+            return;
+        }
         if let TerminalType::Pty {
             resources: PtyResources::Active(pty_tx),
             ..

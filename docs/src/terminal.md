@@ -388,6 +388,114 @@ For advanced keybinding customization, you can send raw text or keystrokes to th
 }
 ```
 
+## tmux Control Mode
+
+Zed can show a tmux session with its own tabs and panes. The windows of the session become nested tabs in the terminal tab, and the panes become split terminals. This feature uses tmux control mode (`tmux -CC`) and needs tmux 3.8 or later.
+
+The feature is off by default. Enable it in your settings:
+
+```json [settings]
+{
+  "terminal": {
+    "tmux_control_mode": true
+  }
+}
+```
+
+The setting applies to terminals that you open after the change. It is a user setting, so a project settings file cannot enable it.
+
+Then start tmux in control mode in a terminal:
+
+```sh
+tmux -CC new -A -s main
+```
+
+You can also start it on a remote host:
+
+```sh
+ssh -t my-host tmux -CC new -A -s main
+```
+
+While the session is attached:
+
+- The terminal tab shows the tmux icon and the name of the session.
+- Each tmux window is a nested tab. Click a nested tab to select its window. The `+` button creates a window.
+- Each tmux pane has a header that looks like a tab. Click a pane to select it.
+- The close button of a nested tab closes the window, and the close button of a pane header closes the pane. tmux stops the programs in them and does not ask for confirmation.
+- Drag a nested tab to change the order of the windows.
+- Drag a pane header to another pane to move or swap the pane. Drag it to a nested tab to move the pane to that window, or to the `+` button to move it to a new window.
+- Drag the border between two panes to resize them.
+- Search, copy, paste, and scrollback work in each pane as in other terminals. The search of the tab uses the active pane.
+- When you close the terminal tab, Zed detaches from the session. The session continues on the tmux server.
+
+### tmux Actions
+
+In control mode, tmux does not read its key bindings, so the tmux prefix key has no function. Zed has an action for each common tmux command instead. The actions are in the command palette while a tmux pane has the focus. Zed defines no default keys for them.
+
+| Action                                        | tmux command                       |
+| --------------------------------------------- | ---------------------------------- |
+| `tmux::NewWindow`                             | `new-window`                       |
+| `tmux::SplitWindowHorizontally`               | `split-window -h`                  |
+| `tmux::SplitWindowVertically`                 | `split-window -v`                  |
+| `tmux::KillPane`                              | `kill-pane`                        |
+| `tmux::KillWindow`                            | `kill-window`                      |
+| `tmux::NextWindow`                            | `next-window`                      |
+| `tmux::PreviousWindow`                        | `previous-window`                  |
+| `tmux::LastWindow`                            | `last-window`                      |
+| `tmux::SelectWindow`                          | `select-window`                    |
+| `tmux::SelectPaneLeft`, `Right`, `Up`, `Down` | `select-pane -L`, `-R`, `-U`, `-D` |
+| `tmux::SelectNextPane`                        | `select-pane -t :.+`               |
+| `tmux::LastPane`                              | `last-pane`                        |
+| `tmux::ResizePaneZoom`                        | `resize-pane -Z`                   |
+| `tmux::ResizePaneLeft`, `Right`, `Up`, `Down` | `resize-pane -L`, `-R`, `-U`, `-D` |
+| `tmux::SwapPaneUp`, `tmux::SwapPaneDown`      | `swap-pane -U`, `-D`               |
+| `tmux::BreakPane`                             | `break-pane`                       |
+| `tmux::NextLayout`                            | `next-layout`                      |
+| `tmux::RotateWindow`                          | `rotate-window`                    |
+| `tmux::RenameWindow`                          | `rename-window`                    |
+| `tmux::RenameSession`                         | `rename-session`                   |
+| `tmux::DetachClient`                          | `detach-client`                    |
+| `tmux::CommandPrompt`                         | A command that you type            |
+| `tmux::ForceQuit`                             | None. See below.                   |
+
+`tmux::SplitWindowHorizontally` puts the new pane to the right of the active pane, as `split-window -h` does. `tmux::ForceQuit` leaves control mode in Zed without a command to tmux. Use it when the connection to tmux is broken and the terminal tab accepts no keys.
+
+To use the keys of tmux, add bindings in the `Terminal && Tmux` context to your keymap. This example repeats a part of the default tmux key table:
+
+```json [keymap]
+{
+  "context": "Terminal && Tmux",
+  "bindings": {
+    "ctrl-b c": "tmux::NewWindow",
+    "ctrl-b %": "tmux::SplitWindowHorizontally",
+    "ctrl-b \"": "tmux::SplitWindowVertically",
+    "ctrl-b x": "tmux::KillPane",
+    "ctrl-b n": "tmux::NextWindow",
+    "ctrl-b p": "tmux::PreviousWindow",
+    "ctrl-b 1": ["tmux::SelectWindow", { "index": 1 }],
+    "ctrl-b left": "tmux::SelectPaneLeft",
+    "ctrl-b right": "tmux::SelectPaneRight",
+    "ctrl-b z": "tmux::ResizePaneZoom",
+    "ctrl-b d": "tmux::DetachClient",
+    "ctrl-b :": "tmux::CommandPrompt",
+    "ctrl-b ctrl-b": ["terminal::SendKeystroke", "ctrl-b"]
+  }
+}
+```
+
+With such a key sequence, Zed waits one second after `ctrl-b` for the second key. Then it sends `ctrl-b` to the program in the pane.
+
+### Limitations
+
+- tmux 3.8 or later is necessary. With an older version, Zed detaches from the session and shows a message.
+- Windows is not supported.
+- All windows of a tmux session have the same size. A window with split panes can show empty areas, because a pane header is higher than one terminal row.
+- Zed does not show floating panes and pane border status lines.
+- The copy mode, the paste buffers, and the choosers of tmux are not available. Use the scrollback and the clipboard of Zed.
+- A pane does not resolve relative paths for path hyperlinks, because Zed does not track the working directory of a tmux pane.
+- After a restart of Zed, the terminal tab is a normal shell. Run the tmux command again to attach to the session.
+- The pane commands of Zed, such as {#action pane::SplitRight}, act on the terminal tab and not on the tmux panes.
+
 ## All Terminal Settings
 
 For the complete list of terminal settings, see the [Terminal section in All Settings](./reference/all-settings.md#terminal).

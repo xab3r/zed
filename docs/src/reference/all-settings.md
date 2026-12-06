@@ -5631,6 +5631,7 @@ List of `integer` column numbers
     "blinking": "terminal_controlled",
     "copy_on_select": false,
     "keep_selection_on_copy": true,
+    "tmux_control_mode": false,
     "open_links_in_mouse_mode": true,
     "dock": "bottom",
     "starts_open": false,
@@ -5856,6 +5857,26 @@ These settings belong inside the `terminal` object.
 {
   "terminal": {
     "keep_selection_on_copy": false
+  }
+}
+```
+
+### Terminal: Tmux Control Mode
+
+- Description: Whether the terminal shows a tmux session with nested tabs and split terminals when a program starts tmux control mode (`tmux -CC`). Requires tmux 3.8 or later. See [tmux Control Mode](../terminal.md#tmux-control-mode).
+- Setting: `tmux_control_mode`
+- Default: `false`
+
+**Options**
+
+`boolean` values
+
+**Example**
+
+```json [settings]
+{
+  "terminal": {
+    "tmux_control_mode": true
   }
 }
 ```
