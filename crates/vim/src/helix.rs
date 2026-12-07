@@ -3078,6 +3078,44 @@ mod test {
     }
 
     #[gpui::test]
+    async fn test_helix_select_to_beginning_of_line_after_select_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut cx = VimTestContext::new(cx, true).await;
+        cx.enable_helix();
+
+        cx.set_state("fn a() {\n    ˇone\n    two\n}", Mode::HelixNormal);
+        cx.simulate_keystrokes("cmd-l");
+        cx.assert_state("fn a() {\n«    one\nˇ»    two\n}", Mode::HelixNormal);
+        cx.simulate_keystrokes("cmd-shift-left");
+        cx.assert_state("fn a() {\n«    oˇ»ne\n    two\n}", Mode::HelixNormal);
+
+        cx.set_state("ˇone\ntwo\nthree", Mode::HelixNormal);
+        cx.simulate_keystrokes("cmd-l");
+        cx.assert_state("«one\nˇ»two\nthree", Mode::HelixNormal);
+        cx.simulate_keystrokes("cmd-shift-left");
+        cx.assert_state("ˇone\ntwo\nthree", Mode::HelixNormal);
+    }
+
+    #[gpui::test]
+    async fn test_helix_select_to_beginning_of_line_keeps_cursor_on_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut cx = VimTestContext::new(cx, true).await;
+        cx.enable_helix();
+
+        cx.set_state("«one\ntˇ»wo\nthree", Mode::HelixNormal);
+        cx.simulate_keystrokes("cmd-shift-left");
+        cx.assert_state("«one\ntˇ»wo\nthree", Mode::HelixNormal);
+
+        cx.set_state("«fn a() {\n    oˇ»ne\n}", Mode::HelixNormal);
+        cx.simulate_keystrokes("cmd-shift-left");
+        cx.assert_state("«fn a() {\n ˇ»   one\n}", Mode::HelixNormal);
+        cx.simulate_keystrokes("cmd-shift-left");
+        cx.assert_state("«fn a() {\n    oˇ»ne\n}", Mode::HelixNormal);
+    }
+
+    #[gpui::test]
     async fn test_goto_last_modification(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
         cx.enable_helix();

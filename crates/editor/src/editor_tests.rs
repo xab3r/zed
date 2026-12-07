@@ -3410,6 +3410,61 @@ fn test_beginning_of_line_stop_at_indent(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_select_to_beginning_of_line_with_cursor_offset_on_selection(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let select_to_beginning = SelectToBeginningOfLine {
+        stop_at_soft_wraps: true,
+        stop_at_indent: true,
+    };
+
+    // Without the cursor offset, the cursor is drawn at the start of the next line.
+    cx.set_state("fn a() {\n«    one\nˇ»    two\n}");
+    cx.update_editor(|editor, window, cx| {
+        editor.select_to_beginning_of_line(&select_to_beginning, window, cx);
+    });
+    cx.assert_editor_state("fn a() {\n«    one\n    ˇ»two\n}");
+
+    // With the cursor offset (vim visual and Helix modes), a forward selection draws its
+    // cursor on the character before the head. The movement starts from the drawn cursor,
+    // and the cursor is drawn on the target, on the same line.
+    cx.update_editor(|editor, _, _| editor.set_cursor_offset_on_selection(true));
+    for (initial_state, expected_state) in [
+        (
+            "fn a() {\n«    one\nˇ»    two\n}",
+            "fn a() {\n«    oˇ»ne\n    two\n}",
+        ),
+        ("one\n«two\nˇ»three", "one\nˇtwo\nthree"),
+        ("«one\ntwo\nˇ»three", "«one\ntˇ»wo\nthree"),
+        ("«one\ntˇ»wo\nthree", "«one\ntˇ»wo\nthree"),
+        ("«fn a() {\n    oˇ»ne\n}", "«fn a() {\n ˇ»   one\n}"),
+        ("«fn a() {\n ˇ»   one\n}", "«fn a() {\n    oˇ»ne\n}"),
+        ("ˇ    one", "«    oˇ»ne"),
+        ("«    oˇ»ne", "ˇ    one"),
+    ] {
+        cx.set_state(initial_state);
+        cx.update_editor(|editor, window, cx| {
+            editor.select_to_beginning_of_line(&select_to_beginning, window, cx);
+        });
+        cx.assert_editor_state(expected_state);
+    }
+
+    cx.set_state("ˇ    one");
+    cx.update_editor(|editor, window, cx| {
+        editor.delete_to_beginning_of_line(
+            &DeleteToBeginningOfLine {
+                stop_at_indent: true,
+            },
+            window,
+            cx,
+        );
+    });
+    cx.assert_editor_state("ˇone");
+}
+
+#[gpui::test]
 fn test_beginning_of_line_with_cursor_between_line_start_and_indent(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
