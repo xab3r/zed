@@ -1333,25 +1333,20 @@ impl TitleSequenceFilter {
     }
 }
 
-/// Makes tmux send a notification when the program or the directory of a pane can have changed.
+/// Makes tmux send a notification when the program of a pane can have changed.
 ///
 /// The value has only numbers. tmux does not escape the value of a
-/// subscription, so a directory name with a line break in it would otherwise
+/// subscription, so a program name with a line break in it would otherwise
 /// add lines to the stream that Zed reads as notifications. The receiver asks
-/// for the names with [`pane_info_command`], whose reply is inside a block.
+/// for the name with [`pane_info_command`], whose reply is inside a block.
 pub fn pane_info_subscription_command() -> String {
     format!(
-        "refresh-client -B '{PANE_INFO_SUBSCRIPTION}:%*:#{{n:pane_current_command}} #{{n:pane_current_path}} #{{cursor_y}} #{{history_size}}'"
+        "refresh-client -B '{PANE_INFO_SUBSCRIPTION}:%*:#{{n:pane_current_command}} #{{cursor_y}} #{{history_size}}'"
     )
 }
 
 pub fn pane_info_command(pane: PaneId) -> String {
-    format!("display-message -p -t {pane} '#{{pane_current_command}}|#{{pane_current_path}}'")
-}
-
-/// Splits the reply to [`pane_info_command`] into command and working directory.
-pub fn parse_pane_info(value: &str) -> (&str, &str) {
-    value.split_once('|').unwrap_or((value, ""))
+    format!("display-message -p -t {pane} '#{{pane_current_command}}'")
 }
 
 #[cfg(test)]

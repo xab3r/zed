@@ -156,7 +156,7 @@ impl Render for DraggedTmuxPane {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         Tab::new("dragged-tmux-pane")
             .toggle_state(true)
-            .child(tab_label(self.title.clone(), true))
+            .child(title_label(self.title.clone(), true))
     }
 }
 
@@ -1016,7 +1016,12 @@ impl TmuxView {
                 },
                 |dragged, _, _, cx| cx.new(|_| dragged.clone()),
             )
-            .child(tab_label(title, is_active).flex_1().min_w_0())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(title_label(title, is_active)),
+            )
             .end_slot(close_button(
                 "Close tmux Pane",
                 cx.listener(move |this, _, _, cx| {
@@ -1210,16 +1215,18 @@ fn tab_label(title: String, is_active: bool) -> gpui::Div {
     h_flex()
         .gap_1()
         .child(Icon::new(IconName::Terminal).color(Color::Muted))
-        .child(
-            Label::new(title)
-                .single_line()
-                .truncate()
-                .color(if is_active {
-                    Color::Default
-                } else {
-                    Color::Muted
-                }),
-        )
+        .child(title_label(title, is_active))
+}
+
+fn title_label(title: String, is_active: bool) -> Label {
+    Label::new(title)
+        .single_line()
+        .truncate()
+        .color(if is_active {
+            Color::Default
+        } else {
+            Color::Muted
+        })
 }
 
 fn close_button(
@@ -1446,7 +1453,7 @@ while IFS= read -r line; do
         list-windows*)
             reply "@0 0 1 * $layout $layout zsh" ;;
         "display-message -p -t %"[0-9]" '#{pane_current_command}"*)
-            reply "zsh|/home/me" ;;
+            reply "zsh" ;;
         "display-message -p -t"*)
             reply "0 1 0 5 0 0 0 1 0 0 0 1 0 0 0 0 0 0 0 20 6 0 8,16" ;;
         "capture-pane -p -e -N"*|"capture-pane -p -e -J -t %"[0-9])

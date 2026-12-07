@@ -40,7 +40,7 @@ use crate::{
         EndReason, LIST_WINDOWS_COMMAND, MINIMUM_VERSION, Notification, PANE_INFO_SUBSCRIPTION,
         PAUSE_AFTER_SECONDS, PaneId, PaneSnapshot, SessionId, SnapshotPart, StreamEvent,
         TitleSequenceFilter, TmuxCommand, TmuxVersion, WindowEntry, WindowId, WindowLayout,
-        color_report_commands, pane_info_command, pane_info_subscription_command, parse_pane_info,
+        color_report_commands, pane_info_command, pane_info_subscription_command,
         sanitize_command_line, send_keys_commands, snapshot_commands,
     },
 };
@@ -369,18 +369,8 @@ impl Terminal {
         cx.notify();
     }
 
-    fn set_tmux_pane_info(&mut self, command: &str, path: &str, cx: &mut Context<Self>) {
-        let directory = path
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
-        let title = match (directory.is_empty(), command.is_empty()) {
-            (false, false) => format!("{directory} — {command}"),
-            (false, true) => directory.to_string(),
-            (true, _) => command.to_string(),
-        };
-        let title = (!title.is_empty()).then_some(title);
+    fn set_tmux_pane_info(&mut self, command: &str, cx: &mut Context<Self>) {
+        let title = (!command.is_empty()).then(|| command.to_string());
         if self.title_override != title {
             self.title_override = title;
             cx.emit(Event::TitleChanged);
@@ -601,14 +591,10 @@ impl TmuxSession {
                 window.active_pane = Some(pane);
             }
             GatewayUpdate::SessionRenamed(name) => self.name = name,
-            GatewayUpdate::PaneInfo {
-                pane,
-                command,
-                path,
-            } => {
+            GatewayUpdate::PaneInfo { pane, command } => {
                 if let Some(terminal) = self.panes.get(&pane) {
                     terminal.update(cx, |terminal, cx| {
-                        terminal.set_tmux_pane_info(&command, &path, cx);
+                        terminal.set_tmux_pane_info(&command, cx);
                     });
                 }
             }
@@ -778,7 +764,6 @@ pub(crate) enum GatewayUpdate {
     PaneInfo {
         pane: PaneId,
         command: String,
-        path: String,
     },
     Message(String),
     Ended,
@@ -1145,17 +1130,12 @@ impl Gateway {
                 if !is_error {
                     // A name can have a line break in it. Inside a reply block
                     // that only gives more lines.
-                    let text = lines
+                    let command = lines
                         .iter()
                         .map(|line| String::from_utf8_lossy(line))
                         .collect::<Vec<_>>()
                         .join("?");
-                    let (command, path) = parse_pane_info(&text);
-                    self.update(GatewayUpdate::PaneInfo {
-                        pane,
-                        command: command.to_string(),
-                        path: path.to_string(),
-                    });
+                    self.update(GatewayUpdate::PaneInfo { pane, command });
                 }
             }
             // `handle_reply` takes the replies to a user command.
@@ -1867,7 +1847,7 @@ mod tests {
         let pane = attach_pane(&mut harness, PaneId(0));
         harness.written();
         complete_snapshot(&mut harness, "first");
-        harness.reply("zsh|/home/me\n");
+        harness.reply("zsh\n");
         harness.receive("%extended-output %0 12 : \\015\\012more\n");
         assert_eq!(pane.lines(), vec!["first", "more"]);
 
@@ -2188,12 +2168,11 @@ mod tests {
         harness.attach_with_one_window();
         let _pane = attach_pane(&mut harness, PaneId(0));
         complete_snapshot(&mut harness, "$ ");
-        harness.reply("zsh|/home/me\n");
+        harness.reply("zsh\n");
         harness.written();
         assert!(matches!(
             harness.updates().last(),
-            Some(GatewayUpdate::PaneInfo { pane: PaneId(0), command, path })
-                if command == "zsh" && path == "/home/me"
+            Some(GatewayUpdate::PaneInfo { pane: PaneId(0), command }) if command == "zsh"
         ));
 
         // The subscription has only numbers and is a trigger. The names come
@@ -2206,11 +2185,10 @@ mod tests {
             vec![format!("{}\n", pane_info_command(PaneId(0)))],
             "one query at a time, and none for a pane that Zed does not show"
         );
-        harness.reply("vim|/home/me/a\n%exit\n");
+        harness.reply("vim\n%exit\n");
         assert!(matches!(
             harness.updates().as_slice(),
-            [GatewayUpdate::PaneInfo { pane: PaneId(0), command, path }]
-                if command == "vim" && path == "/home/me/a?%exit"
+            [GatewayUpdate::PaneInfo { pane: PaneId(0), command }] if command == "vim?%exit"
         ));
 
         let command = |show_output| GatewayRequest::Command {
@@ -2365,7 +2343,7 @@ while IFS= read -r line; do
         list-windows*)
             reply "@0 0 1 * $layout $layout zsh" ;;
         "display-message -p -t %"[0-9]" '#{pane_current_command}"*)
-            reply "zsh|/home/me" ;;
+            reply "zsh" ;;
         "display-message -p -t"*)
             reply "0 1 0 3 0 0 0 1 0 0 0 1 0 0 0 0 0 0 0 20 4 0 8,16" ;;
         "capture-pane -p -e -N"*|"capture-pane -p -e -J -t %"[0-9])
@@ -2494,7 +2472,7 @@ sleep 2
         let content = pane.read_with(cx, |pane, _| pane.get_content());
         // The screen title sequence before `live` is not shown as text.
         assert!(!content.contains("zsh"), "{content}");
-        assert_eq!(pane.read_with(cx, |pane, _| pane.title(true)), "me — zsh");
+        assert_eq!(pane.read_with(cx, |pane, _| pane.title(true)), "zsh");
         // tmux got the foreground and the background color of the theme for the pane.
         assert!(content.contains("colors:10;rgb:"), "{content}");
         assert!(content.replace('\n', "").contains("11;rgb:"), "{content}");
