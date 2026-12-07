@@ -16,13 +16,14 @@ use gpui::{
 use project::Project;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use settings::{ClosePosition, Settings};
 use terminal::{
     Event as TerminalEvent, Terminal,
     tmux::{Direction, LayoutCell, PaneId, SplitDirection, TmuxCommand, WindowId},
     tmux_session::{TmuxSession, TmuxSessionEvent, TmuxWindow},
 };
-use ui::{IconButtonShape, Tab, TabBar, TabPosition, Tooltip, prelude::*};
-use workspace::{Toast, Workspace, notifications::NotificationId};
+use ui::{IconButtonShape, Tab, TabBar, TabCloseSide, TabPosition, Tooltip, prelude::*};
+use workspace::{Toast, Workspace, item::ItemSettings, notifications::NotificationId};
 
 use crate::TerminalView;
 
@@ -941,6 +942,7 @@ impl TmuxView {
         let name = window.name.clone();
         Tab::new(("tmux-window", id.0 as usize))
             .position(position)
+            .close_side(tab_close_side(cx))
             .toggle_state(is_active)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.send(TmuxCommand::SelectWindow(id), cx);
@@ -1012,6 +1014,7 @@ impl TmuxView {
             .unwrap_or_default();
         Tab::new(("tmux-pane", pane.0 as usize))
             .w_full()
+            .close_side(tab_close_side(cx))
             .toggle_state(is_active)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_pane(pane, window, cx);
@@ -1242,6 +1245,13 @@ fn title_label(title: String, is_active: bool) -> Label {
         } else {
             Color::Muted
         })
+}
+
+fn tab_close_side(cx: &App) -> TabCloseSide {
+    match ItemSettings::get_global(cx).close_position {
+        ClosePosition::Left => TabCloseSide::Start,
+        ClosePosition::Right => TabCloseSide::End,
+    }
 }
 
 fn close_button(

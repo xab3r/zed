@@ -421,7 +421,7 @@ While the session is attached:
 - The terminal tab shows the tmux icon and the name of the session.
 - Each tmux window is a nested tab. Click a nested tab to select its window. The `+` button creates a window.
 - In a tmux window with two or more panes, each pane has a header that looks like a tab. A window with one pane shows no pane header. Click a pane to select it.
-- The close button of a nested tab closes the window, and the close button of a pane header closes the pane. tmux stops the programs in them and does not ask for confirmation.
+- The close button of a nested tab closes the window, and the close button of a pane header closes the pane. tmux stops the programs in them and does not ask for confirmation. The `tabs.close_position` setting puts the close button at the left or the right side.
 - Drag a nested tab to change the order of the windows.
 - Drag a pane header to another pane to move or swap the pane. Drag it to a nested tab to move the pane to that window, or to the `+` button to move it to a new window.
 - Drag the border between two panes to resize them.
