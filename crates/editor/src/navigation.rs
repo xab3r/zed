@@ -533,17 +533,31 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let stop_at_indent = action.stop_at_indent && !self.mode.is_single_line();
+        let cursor_offset_on_selection = self.cursor_offset_on_selection;
         self.change_selections(Default::default(), window, cx, |s| {
-            s.move_heads_with(&mut |map, head, _| {
-                (
-                    movement::indented_line_beginning(
-                        map,
-                        head,
-                        action.stop_at_soft_wraps,
-                        stop_at_indent,
-                    ),
-                    SelectionGoal::None,
-                )
+            s.move_with(&mut |map, selection| {
+                // With the cursor offset (vim visual and Helix modes), a forward selection draws
+                // its cursor on the character before the head. Move from the drawn cursor, and
+                // keep the head after the target, so that the cursor is drawn on the target.
+                // Reversed selections are excluded, so `DeleteToBeginningOfLine` is not affected.
+                let use_cursor_offset = cursor_offset_on_selection && !selection.reversed;
+                let cursor = if use_cursor_offset && !selection.is_empty() {
+                    movement::left(map, selection.head())
+                } else {
+                    selection.head()
+                };
+                let target = movement::indented_line_beginning(
+                    map,
+                    cursor,
+                    action.stop_at_soft_wraps,
+                    stop_at_indent,
+                );
+                let new_head = if use_cursor_offset && target > selection.tail() {
+                    movement::right(map, target)
+                } else {
+                    target
+                };
+                selection.set_head(new_head, SelectionGoal::None);
             });
         });
     }
