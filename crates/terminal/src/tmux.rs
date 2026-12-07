@@ -355,9 +355,12 @@ pub enum Notification {
         name: String,
     },
     SessionRenamed {
+        /// Old tmux versions send only the name.
+        session: Option<SessionId>,
         name: String,
     },
     SessionWindowChanged {
+        session: SessionId,
         window: WindowId,
     },
     SubscriptionChanged {
@@ -433,18 +436,21 @@ impl Notification {
                 }
             }
             b"%session-renamed" => {
-                // Old tmux versions send only the name.
-                let name = match split_once(arguments, b" ") {
-                    Some((session, name)) if parse_id(session, SessionId::parse).is_some() => name,
-                    _ => arguments,
+                let session_and_name = split_once(arguments, b" ")
+                    .and_then(|(session, name)| Some((parse_id(session, SessionId::parse)?, name)));
+                let (session, name) = match session_and_name {
+                    Some((session, name)) => (Some(session), name),
+                    None => (None, arguments),
                 };
                 Self::SessionRenamed {
+                    session,
                     name: String::from_utf8_lossy(name).into_owned(),
                 }
             }
             b"%session-window-changed" => {
-                let (_, window) = split_once(arguments, b" ")?;
+                let (session, window) = split_once(arguments, b" ")?;
                 Self::SessionWindowChanged {
+                    session: parse_id(session, SessionId::parse)?,
                     window: parse_id(window, WindowId::parse)?,
                 }
             }
@@ -1590,12 +1596,21 @@ mod tests {
         assert_eq!(
             Notification::parse(b"%session-renamed $0 new name"),
             Notification::SessionRenamed {
+                session: Some(SessionId(0)),
                 name: "new name".to_string()
             }
         );
         assert_eq!(
-            Notification::parse(b"%session-window-changed $0 @4"),
+            Notification::parse(b"%session-renamed old name"),
+            Notification::SessionRenamed {
+                session: None,
+                name: "old name".to_string()
+            }
+        );
+        assert_eq!(
+            Notification::parse(b"%session-window-changed $2 @4"),
             Notification::SessionWindowChanged {
+                session: SessionId(2),
                 window: WindowId(4)
             }
         );

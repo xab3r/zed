@@ -38,10 +38,10 @@ use crate::{
     terminal_settings::{AlternateScroll, CursorShape},
     tmux::{
         EndReason, LIST_WINDOWS_COMMAND, MINIMUM_VERSION, Notification, PANE_INFO_SUBSCRIPTION,
-        PAUSE_AFTER_SECONDS, PaneId, PaneSnapshot, SnapshotPart, StreamEvent, TitleSequenceFilter,
-        TmuxCommand, TmuxVersion, WindowEntry, WindowId, WindowLayout, color_report_commands,
-        pane_info_command, pane_info_subscription_command, parse_pane_info, sanitize_command_line,
-        send_keys_commands, snapshot_commands,
+        PAUSE_AFTER_SECONDS, PaneId, PaneSnapshot, SessionId, SnapshotPart, StreamEvent,
+        TitleSequenceFilter, TmuxCommand, TmuxVersion, WindowEntry, WindowId, WindowLayout,
+        color_report_commands, pane_info_command, pane_info_subscription_command, parse_pane_info,
+        sanitize_command_line, send_keys_commands, snapshot_commands,
     },
 };
 
@@ -542,6 +542,12 @@ impl TmuxSession {
         self.request(GatewayRequest::Detach);
     }
 
+    /// Reads the windows, their layouts, and their active panes from tmux
+    /// again, and gives the current window the size of this client again.
+    pub fn resync(&self) {
+        self.request(GatewayRequest::Resync);
+    }
+
     fn request(&self, request: GatewayRequest) {
         // The gateway is gone when the PTY is closed.
         self.requests_tx.unbounded_send(request).ok();
@@ -736,6 +742,7 @@ pub(crate) enum GatewayRequest {
     },
     SetColors(PaneColors),
     Detach,
+    Resync,
     ForceEnd,
 }
 
@@ -844,6 +851,7 @@ struct Gateway {
     updates_tx: UnboundedSender<GatewayUpdate>,
     sync_marker: String,
     phase: Phase,
+    session_id: Option<SessionId>,
     session_name: String,
     /// One entry for each command that is sent and not answered. tmux answers in order.
     pending_replies: VecDeque<PendingReply>,
@@ -879,6 +887,7 @@ impl Gateway {
             text_started: false,
             next_command_marker: 0,
             phase: Phase::Idle,
+            session_id: None,
             session_name: String::new(),
             pending_replies: VecDeque::new(),
             block: None,
@@ -894,6 +903,7 @@ impl Gateway {
 
     fn reset(&mut self, phase: Phase) {
         self.phase = phase;
+        self.session_id = None;
         self.session_name.clear();
         self.pending_replies.clear();
         self.block = None;
@@ -1260,7 +1270,8 @@ impl Gateway {
     fn handle_notification(&mut self, notification: Notification) {
         match self.phase {
             Phase::WaitingForSession => match notification {
-                Notification::SessionChanged { name, .. } => {
+                Notification::SessionChanged { session, name } => {
+                    self.session_id = Some(session);
                     self.session_name = name;
                     self.phase = Phase::Syncing;
                     (self.write)(
@@ -1328,17 +1339,22 @@ impl Gateway {
             Notification::WindowPaneChanged { window, pane } => {
                 self.update(GatewayUpdate::ActivePane { window, pane });
             }
-            Notification::SessionChanged { name, .. } => {
+            Notification::SessionChanged { session, name } => {
+                self.session_id = Some(session);
                 self.session_name = name.clone();
                 self.update(GatewayUpdate::Attached { name });
                 self.request_window_list();
             }
-            Notification::SessionRenamed { name } => {
-                self.session_name = name.clone();
-                self.update(GatewayUpdate::SessionRenamed(name));
+            Notification::SessionRenamed { session, name } => {
+                if session.is_none_or(|session| self.is_own_session(session)) {
+                    self.session_name = name.clone();
+                    self.update(GatewayUpdate::SessionRenamed(name));
+                }
             }
-            Notification::SessionWindowChanged { window } => {
-                self.update(GatewayUpdate::ActiveWindow(window));
+            Notification::SessionWindowChanged { session, window } => {
+                if self.is_own_session(session) {
+                    self.update(GatewayUpdate::ActiveWindow(window));
+                }
             }
             Notification::SubscriptionChanged { name, pane, .. } => {
                 if name == PANE_INFO_SUBSCRIPTION
@@ -1361,6 +1377,13 @@ impl Gateway {
             Notification::Pause(pane) => self.resume_paused_pane(pane),
             Notification::Continue(_) | Notification::Other => {}
         }
+    }
+
+    /// tmux sends some session notifications to all control clients, also
+    /// for the sessions of other clients. A window that a different client
+    /// selects in its own session must not change the window of this client.
+    fn is_own_session(&self, session: SessionId) -> bool {
+        self.session_id == Some(session)
     }
 
     fn handle_request(&mut self, request: GatewayRequest) {
@@ -1442,6 +1465,16 @@ impl Gateway {
                 Phase::Syncing => self.detach_requested = true,
                 Phase::Idle | Phase::WaitingForSession | Phase::Refused | Phase::Exiting => {}
             },
+            GatewayRequest::Resync => {
+                if self.phase == Phase::Attached {
+                    // With `window-size latest`, a different client takes the
+                    // window size when the user types in it. Keys and
+                    // `refresh-client -C` of a control client do not take the
+                    // size back, but a selection of the current window does.
+                    self.send("select-window", PendingReply::Ignore);
+                    self.request_window_list();
+                }
+            }
             GatewayRequest::ForceEnd => self.reset(Phase::Idle),
         }
     }
@@ -2094,6 +2127,15 @@ mod tests {
             harness.updates().as_slice(),
             [GatewayUpdate::ActiveWindow(WindowId(1))]
         ));
+
+        // A different client changes the window or the name of its own session.
+        harness.receive("%session-window-changed $1 @0\n%session-renamed $1 other\n");
+        assert!(harness.written().is_empty());
+        let updates = harness.updates();
+        assert!(
+            updates.is_empty(),
+            "the notifications of a different session are ignored, got {updates:?}"
+        );
         harness.reply(&format!(
             "@0 0 0 - {TWO_PANES} {TWO_PANES} zsh\n@1 1 1 * {ONE_PANE} {ONE_PANE} my win\n"
         ));
@@ -2107,6 +2149,37 @@ mod tests {
             panic!("expected the window list, got {updates:?}");
         };
         assert_eq!(windows[1].name, "my win");
+    }
+
+    #[test]
+    fn resync_selects_the_current_window_and_lists_the_windows() {
+        let mut harness = Harness::new();
+        harness.gateway.handle_request(GatewayRequest::Resync);
+        assert!(
+            harness.written().is_empty(),
+            "nothing is written before tmux has a session"
+        );
+
+        harness.attach_with_one_window();
+        harness.written();
+        harness.updates();
+
+        harness.gateway.handle_request(GatewayRequest::Resync);
+        assert_eq!(
+            harness.written(),
+            vec![
+                "select-window\n".to_string(),
+                format!("{LIST_WINDOWS_COMMAND}\n"),
+            ]
+        );
+        harness.reply("");
+        harness.reply(&format!("@0 0 1 * {TWO_PANES} {TWO_PANES} zsh\n"));
+        let updates = harness.updates();
+        let [GatewayUpdate::Windows(windows)] = updates.as_slice() else {
+            panic!("expected the window list, got {updates:?}");
+        };
+        assert_eq!(windows[0].layout.panes().len(), 2);
+        assert_eq!(windows[0].active_pane, Some(PaneId(1)));
     }
 
     #[test]

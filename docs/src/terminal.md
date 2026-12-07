@@ -456,9 +456,12 @@ In control mode, tmux does not read its key bindings, so the tmux prefix key has
 | `tmux::RenameSession`                         | `rename-session`                   |
 | `tmux::DetachClient`                          | `detach-client`                    |
 | `tmux::CommandPrompt`                         | A command that you type            |
+| `tmux::Resync`                                | `select-window`, `list-windows`    |
 | `tmux::ForceQuit`                             | None. See below.                   |
 
 `tmux::SplitWindowHorizontally` puts the new pane to the right of the active pane, as `split-window -h` does. `tmux::ForceQuit` leaves control mode in Zed without a command to tmux. Use it when the connection to tmux is broken and the terminal tab accepts no keys.
+
+`tmux::Resync` reads the windows, the layouts, and the active panes from tmux again. Then it moves the focus to the active pane. Use it when the nested tabs or the panes do not agree with tmux. When a different client is attached to the same session, that client gets the window size when you type in it. This is the function of the tmux option `window-size latest`, which is the default. `tmux::Resync` also gives the current window the size of the terminal tab again.
 
 To use the keys of tmux, add bindings in the `Terminal && Tmux` context to your keymap. This example repeats a part of the default tmux key table:
 

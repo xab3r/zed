@@ -85,6 +85,8 @@ actions!(
         DetachClient,
         /// Opens a prompt for a tmux command.
         CommandPrompt,
+        /// Reads the tmux windows and panes again, and fits the current tmux window to the terminal tab.
+        Resync,
         /// Leaves tmux control mode in this terminal when the control stream is broken.
         ForceQuit,
     ]
@@ -529,8 +531,15 @@ impl TmuxView {
         if self.prompt.is_some() {
             return;
         }
+        // `contains_focused` uses the last rendered frame. When tmux changes
+        // the window two times before a render, the focus is in a pane that
+        // the frame does not have.
         let has_focus = self.gateway_focus_handle.is_focused(window)
-            || self.focus_handle.contains_focused(window, cx);
+            || self.focus_handle.contains_focused(window, cx)
+            || self
+                .panes
+                .values()
+                .any(|pane| pane.view.focus_handle(cx).is_focused(window));
         if has_focus && let Some(pane) = tmux_active.and_then(|pane| self.panes.get(&pane)) {
             let focus_handle = pane.view.focus_handle(cx);
             if !focus_handle.is_focused(window) {
@@ -794,6 +803,15 @@ impl TmuxView {
 
     fn command_prompt(&mut self, _: &CommandPrompt, window: &mut Window, cx: &mut Context<Self>) {
         self.open_prompt(PromptKind::Command, String::new(), window, cx);
+    }
+
+    fn resync(&mut self, _: &Resync, window: &mut Window, cx: &mut Context<Self>) {
+        // A selection that tmux does not confirm stops `sync_focus`, so the
+        // view follows tmux again only without it.
+        self.pending_active_pane = None;
+        self.session.read(cx).resync();
+        self.sync_focus(window, cx);
+        cx.notify();
     }
 
     fn force_quit(&mut self, _: &ForceQuit, _: &mut Window, cx: &mut Context<Self>) {
@@ -1339,6 +1357,7 @@ impl Render for TmuxView {
             .on_action(cx.listener(Self::rename_window))
             .on_action(cx.listener(Self::rename_session))
             .on_action(cx.listener(Self::command_prompt))
+            .on_action(cx.listener(Self::resync))
             .on_action(cx.listener(Self::force_quit))
             .child(self.render_window_tabs(cx))
             .child(
@@ -1805,6 +1824,24 @@ sleep 2
         .await;
         assert_eq!(
             tmux_view.read_with(cx, |tmux_view, _| tmux_view.pane_drop_target),
+            None
+        );
+
+        // Zed has the first pane as active, but the window list of the
+        // scripted tmux has the second pane. A selection that tmux does not
+        // confirm stops the view from following tmux until the resync.
+        cx.update(|window, cx| window.focus(&first_focus, cx));
+        tmux_view.update(cx, |tmux_view, _| {
+            tmux_view.pending_active_pane = Some(PaneId(0));
+        });
+        cx.dispatch_action(Resync);
+        wait_until(cx, "the focus in the pane that tmux has as active", |cx| {
+            cx.update(|window, _| second_focus.is_focused(window))
+        })
+        .await;
+        assert!(pane_content(&tmux_view, 0, cx).contains("cmd:select-window"));
+        assert_eq!(
+            tmux_view.read_with(cx, |tmux_view, _| tmux_view.pending_active_pane),
             None
         );
 
