@@ -939,7 +939,7 @@ impl TmuxView {
     ) -> Tab {
         let id = window.id;
         let is_active = window.active;
-        let name = window.name.clone();
+        let name = format!("{}:{}", window.index, window.name);
         Tab::new(("tmux-window", id.0 as usize))
             .position(position)
             .close_side(tab_close_side(cx))
