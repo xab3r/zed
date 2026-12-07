@@ -8021,7 +8021,7 @@ fn terminal_page() -> SettingsPage {
         ]
     }
 
-    fn behavior_settings_section() -> [SettingsPageItem; 7] {
+    fn behavior_settings_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader("Behavior Settings"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8103,6 +8103,29 @@ fn terminal_page() -> SettingsPage {
                             .terminal
                             .get_or_insert_default()
                             .tmux_control_mode = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Tmux Active Pane Border Width",
+                description: "Width of the border inside the text area of the active pane in tmux control mode. When set to 0, the active pane has no border.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal.tmux_active_pane_border_width"),
+                    pick: |settings_content| {
+                        settings_content
+                            .terminal
+                            .as_ref()?
+                            .tmux_active_pane_border_width
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .terminal
+                            .get_or_insert_default()
+                            .tmux_active_pane_border_width = value;
                     },
                 }),
                 metadata: None,

@@ -36,6 +36,7 @@ pub struct TerminalSettings {
     pub copy_on_select: bool,
     pub keep_selection_on_copy: bool,
     pub tmux_control_mode: bool,
+    pub tmux_active_pane_border_width: Pixels,
     pub open_links_in_mouse_mode: bool,
     pub button: bool,
     pub dock: TerminalDockPosition,
@@ -109,6 +110,10 @@ impl settings::Settings for TerminalSettings {
             copy_on_select: user_content.copy_on_select.unwrap(),
             keep_selection_on_copy: user_content.keep_selection_on_copy.unwrap(),
             tmux_control_mode: user_content.tmux_control_mode.unwrap(),
+            tmux_active_pane_border_width: user_content
+                .tmux_active_pane_border_width
+                .unwrap()
+                .into_gpui(),
             open_links_in_mouse_mode: user_content.open_links_in_mouse_mode.unwrap(),
             button: user_content.button.unwrap(),
             dock: user_content.dock.unwrap(),

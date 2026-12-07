@@ -2239,6 +2239,10 @@
     // tmux control mode (`tmux -CC`). The windows of the session become nested
     // tabs and the panes become split terminals. Requires tmux 3.8 or later.
     "tmux_control_mode": false,
+    // Inset border width of the text area of the active pane in tmux control
+    // mode, in pixels. 0 means no border. The theme sets the border color with
+    // `terminal.tmux_active_pane_border_color`.
+    "tmux_active_pane_border_width": 0.0,
     // Whether cmd-click (ctrl-click on Linux and Windows) opens hyperlinks even
     // when the terminal application has enabled mouse reporting (e.g. vim with
     // mouse=a, htop). When false, these clicks are forwarded to the application

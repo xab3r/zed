@@ -175,6 +175,12 @@ pub struct TerminalSettingsContent {
     ///
     /// Default: false
     pub tmux_control_mode: Option<bool>,
+    /// The width of the border around the text area of the active pane in
+    /// tmux control mode. The border is drawn inside the text area. When set
+    /// to 0, the active pane has no border.
+    ///
+    /// Default: 0.0
+    pub tmux_active_pane_border_width: Option<crate::PixelSetting>,
     /// Whether cmd-click (ctrl-click on Linux and Windows) opens hyperlinks even
     /// when the terminal application has enabled mouse reporting (e.g. vim with
     /// mouse=a, htop). When false, these clicks are forwarded to the application
@@ -251,9 +257,10 @@ crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
     options: {
         font_size, font_family, font_fallbacks, line_height, font_features, font_weight,
         cursor_shape, blinking, alternate_scroll, option_as_meta, copy_on_select,
-        keep_selection_on_copy, tmux_control_mode, open_links_in_mouse_mode, button, dock,
-        starts_open, flexible, default_width, default_height, max_scroll_history_lines,
-        scroll_multiplier, toolbar, scrollbar, minimum_contrast, show_count_badge, bell,
+        keep_selection_on_copy, tmux_control_mode, tmux_active_pane_border_width,
+        open_links_in_mouse_mode, button, dock, starts_open, flexible, default_width,
+        default_height, max_scroll_history_lines, scroll_multiplier, toolbar, scrollbar,
+        minimum_contrast, show_count_badge, bell,
     },
     defaults: {},
 });

@@ -5632,6 +5632,7 @@ List of `integer` column numbers
     "copy_on_select": false,
     "keep_selection_on_copy": true,
     "tmux_control_mode": false,
+    "tmux_active_pane_border_width": 0.0,
     "open_links_in_mouse_mode": true,
     "dock": "bottom",
     "starts_open": false,
@@ -5877,6 +5878,26 @@ These settings belong inside the `terminal` object.
 {
   "terminal": {
     "tmux_control_mode": true
+  }
+}
+```
+
+### Terminal: Tmux Active Pane Border Width
+
+- Description: The width in pixels of the border inside the text area of the active pane in tmux control mode. When set to `0`, the active pane has no border. The theme color `terminal.tmux_active_pane_border_color` sets the color of the border. See [Active Pane Border](../terminal.md#active-pane-border).
+- Setting: `tmux_active_pane_border_width`
+- Default: `0.0`
+
+**Options**
+
+`float` values
+
+**Example**
+
+```json [settings]
+{
+  "terminal": {
+    "tmux_active_pane_border_width": 2
   }
 }
 ```

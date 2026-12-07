@@ -428,6 +428,27 @@ While the session is attached:
 - Search, copy, paste, and scrollback work in each pane as in other terminals. The search of the tab uses the active pane.
 - When you close the terminal tab, Zed detaches from the session. The session continues on the tmux server.
 
+### Active Pane Border
+
+To show a border on the active pane, open the Settings Editor and search for `tmux_active_pane_border_width`. Set it to a width in pixels. The default is `0`, which shows no border.
+
+Zed draws the border inside the text area of the pane, below the pane header. The border does not change the size of the pane. As in tmux, a window that shows one pane has no border.
+
+The theme color `terminal.tmux_active_pane_border_color` sets the color of the border. When a theme does not set this color, Zed uses the theme color `border.selected`. To change the color for one theme, use [`theme_overrides`](./themes.md#theme-overrides):
+
+```json [settings]
+{
+  "terminal": {
+    "tmux_active_pane_border_width": 2
+  },
+  "theme_overrides": {
+    "One Dark": {
+      "terminal.tmux_active_pane_border_color": "#e5c07bff"
+    }
+  }
+}
+```
+
 ### tmux Actions
 
 In control mode, tmux does not read its key bindings, so the tmux prefix key has no function. Zed has an action for each common tmux command instead. The actions are in the command palette while a tmux pane has the focus. Zed defines no default keys for them.

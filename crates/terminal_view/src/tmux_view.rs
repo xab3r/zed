@@ -19,6 +19,7 @@ use serde::Deserialize;
 use settings::{ClosePosition, Settings};
 use terminal::{
     Event as TerminalEvent, Terminal,
+    terminal_settings::TerminalSettings,
     tmux::{Direction, LayoutCell, PaneId, SplitDirection, TmuxCommand, WindowId},
     tmux_session::{TmuxSession, TmuxSessionEvent, TmuxWindow},
 };
@@ -1051,6 +1052,7 @@ impl TmuxView {
         cell: &LayoutCell,
         metrics: CellMetrics,
         active_pane: Option<PaneId>,
+        bordered_pane: Option<PaneId>,
         cx: &Context<Self>,
     ) -> AnyElement {
         match cell {
@@ -1065,6 +1067,20 @@ impl TmuxView {
                     .pane_drop_target
                     .filter(|(target, _)| *target == pane)
                     .map(|(_, zone)| zone);
+                let border_width = TerminalSettings::get_global(cx).tmux_active_pane_border_width;
+                let border = (bordered_pane == Some(pane) && border_width > px(0.)).then(|| {
+                    // A pane after the first column is under the divider of
+                    // a split, which covers its first pixel column.
+                    let divider_width = if geometry.x > 0 { px(1.) } else { px(0.) };
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .left(divider_width)
+                        .border(border_width)
+                        .border_color(cx.theme().colors().terminal_tmux_active_pane_border_color)
+                });
                 v_flex()
                     .relative()
                     .flex_none()
@@ -1074,9 +1090,11 @@ impl TmuxView {
                     })
                     .child(
                         div()
+                            .relative()
                             .w_full()
                             .h(grid_height)
-                            .children(self.panes.get(&pane).map(|pane| pane.view.clone())),
+                            .children(self.panes.get(&pane).map(|pane| pane.view.clone()))
+                            .children(border),
                     )
                     .child(
                         // Above the terminal, so that the terminal element
@@ -1151,7 +1169,7 @@ impl TmuxView {
                         div()
                             .relative()
                             .flex_none()
-                            .child(self.render_cell(child, metrics, active_pane, cx))
+                            .child(self.render_cell(child, metrics, active_pane, bordered_pane, cx))
                             .children(divider)
                             .children(handle)
                     }))
@@ -1284,8 +1302,12 @@ impl Render for TmuxView {
         });
         let this = cx.entity().downgrade();
 
-        let panes =
-            layout.map(|(layout, metrics)| self.render_cell(&layout, metrics, active_pane, cx));
+        // Like tmux, which draws pane borders only between panes.
+        let bordered_pane =
+            active_pane.filter(|_| matches!(layout, Some((LayoutCell::Split { .. }, _))));
+        let panes = layout.map(|(layout, metrics)| {
+            self.render_cell(&layout, metrics, active_pane, bordered_pane, cx)
+        });
         let prompt = self
             .prompt
             .as_ref()
