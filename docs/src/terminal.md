@@ -432,7 +432,7 @@ While the session is attached:
 
 To show a border on the active pane, open the Settings Editor and search for `tmux_active_pane_border_width`. Set it to a width in pixels. The default is `0`, which shows no border.
 
-Zed draws the border inside the text area of the pane, below the pane header. The border does not change the size of the pane. As in tmux, a window that shows one pane has no border.
+Zed draws the border inside the area of the pane, below the pane header. This area includes the empty space that is too small for one more row or column of text, at the edges of the terminal tab and below a column that has fewer pane headers. The border does not change the number of rows and columns of the pane. As in tmux, a window that shows one pane has no border.
 
 The theme color `terminal.tmux_active_pane_border_color` sets the color of the border. When a theme does not set this color, Zed uses the theme color `border.selected`. To change the color for one theme, use [`theme_overrides`](./themes.md#theme-overrides):
 

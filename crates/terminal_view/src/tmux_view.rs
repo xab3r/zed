@@ -1081,9 +1081,13 @@ impl TmuxView {
                         .border(border_width)
                         .border_color(cx.theme().colors().terminal_tmux_active_pane_border_color)
                 });
+                // The width is the smallest size of the pane. The pane grows
+                // into the pixels that its part of the window has in addition
+                // to the grid, so that the border covers them.
                 v_flex()
                     .relative()
-                    .flex_none()
+                    .flex_grow_1()
+                    .flex_shrink_0()
                     .w(width)
                     .when(metrics.header_height.is_some(), |this| {
                         this.child(self.render_pane_header(pane, active_pane == Some(pane), cx))
@@ -1091,9 +1095,18 @@ impl TmuxView {
                     .child(
                         div()
                             .relative()
+                            .flex_grow_1()
+                            .flex_shrink_0()
                             .w_full()
-                            .h(grid_height)
-                            .children(self.panes.get(&pane).map(|pane| pane.view.clone()))
+                            .child(
+                                // The terminal element resizes the terminal
+                                // to its bounds, so it gets the grid size and
+                                // not the size of the pane.
+                                div()
+                                    .w(width)
+                                    .h(grid_height)
+                                    .children(self.panes.get(&pane).map(|pane| pane.view.clone())),
+                            )
                             .children(border),
                     )
                     .child(
@@ -1140,12 +1153,15 @@ impl TmuxView {
                 let direction = *direction;
                 let border_color = cx.theme().colors().border;
                 let container = match direction {
-                    SplitDirection::LeftRight => h_flex().items_start(),
-                    SplitDirection::TopBottom => v_flex().items_start(),
+                    SplitDirection::LeftRight => h_flex(),
+                    SplitDirection::TopBottom => v_flex(),
                 };
                 container
-                    .flex_none()
+                    .flex_grow_1()
+                    .flex_shrink_0()
+                    .items_stretch()
                     .children(children.iter().enumerate().map(|(index, child)| {
+                        let is_last = index + 1 == children.len();
                         let previous = index.checked_sub(1).and_then(|index| children.get(index));
                         let divider = previous.map(|_| {
                             // Not in the layout flow: a divider with a size of
@@ -1158,17 +1174,16 @@ impl TmuxView {
                         });
                         let handle = previous
                             .and_then(|previous| {
-                                DraggedDivider::between(
-                                    previous,
-                                    child,
-                                    index + 1 == children.len(),
-                                    direction,
-                                )
+                                DraggedDivider::between(previous, child, is_last, direction)
                             })
                             .map(render_divider_handle);
-                        div()
+                        // Only the last cell grows: the cells before it keep
+                        // their grid size, so that they stay on the cell grid.
+                        h_flex()
                             .relative()
+                            .items_stretch()
                             .flex_none()
+                            .when(is_last, |this| this.flex_grow_1())
                             .child(self.render_cell(child, metrics, active_pane, bordered_pane, cx))
                             .children(divider)
                             .children(handle)
@@ -1413,8 +1428,9 @@ impl Render for TmuxView {
             .on_action(cx.listener(Self::force_quit))
             .child(self.render_window_tabs(cx))
             .child(
-                div()
+                h_flex()
                     .relative()
+                    .items_stretch()
                     .flex_1()
                     .min_h_0()
                     .w_full()
