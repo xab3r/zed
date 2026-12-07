@@ -305,7 +305,21 @@ fn render_divider_handle(dragged: DraggedDivider) -> Stateful<gpui::Div> {
 struct CellMetrics {
     cell_width: Pixels,
     line_height: Pixels,
-    header_height: Pixels,
+    /// `None` when the panes show no header.
+    header_height: Option<Pixels>,
+}
+
+impl CellMetrics {
+    /// A window with one pane shows no pane header. The full layout decides
+    /// and not the visible one: a zoomed pane keeps its header, so that a
+    /// zoom does not change the client size.
+    fn for_window(self, window: &TmuxWindow) -> Self {
+        let has_split = matches!(window.layout.root, Some(LayoutCell::Split { .. }));
+        Self {
+            header_height: self.header_height.filter(|_| has_split),
+            ..self
+        }
+    }
 }
 
 pub(crate) struct TmuxView {
@@ -831,7 +845,7 @@ impl TmuxView {
         Some(CellMetrics {
             cell_width: bounds.cell_width,
             line_height: bounds.line_height,
-            header_height: Tab::container_height(cx),
+            header_height: Some(Tab::container_height(cx)),
         })
     }
 
@@ -852,13 +866,12 @@ impl TmuxView {
             .iter()
             // The full layout and not the visible one: a zoom would else
             // change the client size and resize all windows two times.
-            .filter_map(|window| window.layout.root.as_ref())
-            .map(|root| layout_overhead(root, metrics))
+            .filter_map(|window| {
+                let root = window.layout.root.as_ref()?;
+                Some(layout_overhead(root, metrics.for_window(window)))
+            })
             .fold(
-                (
-                    metrics.cell_width + PANE_SLACK,
-                    metrics.header_height + PANE_SLACK,
-                ),
+                (metrics.cell_width + PANE_SLACK, PANE_SLACK),
                 |(width, height), (other_width, other_height)| {
                     (width.max(other_width), height.max(other_height))
                 },
@@ -1053,7 +1066,9 @@ impl TmuxView {
                     .relative()
                     .flex_none()
                     .w(width)
-                    .child(self.render_pane_header(pane, active_pane == Some(pane), cx))
+                    .when(metrics.header_height.is_some(), |this| {
+                        this.child(self.render_pane_header(pane, active_pane == Some(pane), cx))
+                    })
                     .child(
                         div()
                             .w_full()
@@ -1175,14 +1190,14 @@ impl TmuxView {
 
 /// The pixels that a layout cell needs in addition to its terminal cells.
 ///
-/// A pane needs a gutter at its left and a header above its grid. tmux puts
-/// one separator cell between two panes, and Zed draws no separator cell, so
-/// each separator gives one cell back.
+/// A pane needs a gutter at its left and, if the window shows pane headers, a
+/// header above its grid. tmux puts one separator cell between two panes, and
+/// Zed draws no separator cell, so each separator gives one cell back.
 fn layout_overhead(cell: &LayoutCell, metrics: CellMetrics) -> (Pixels, Pixels) {
     match cell {
         LayoutCell::Pane { .. } => (
             metrics.cell_width + PANE_SLACK,
-            metrics.header_height + PANE_SLACK,
+            metrics.header_height.unwrap_or_default() + PANE_SLACK,
         ),
         LayoutCell::Split {
             direction,
@@ -1253,16 +1268,14 @@ impl Render for TmuxView {
 
         let metrics = self.cell_metrics(cx);
         let active_pane = self.active_pane(cx);
-        let layout = self
-            .session
-            .read(cx)
-            .active_window()
-            .and_then(|window| window.visible_layout.root.clone());
+        let layout = self.session.read(cx).active_window().and_then(|window| {
+            let metrics = metrics?.for_window(window);
+            Some((window.visible_layout.root.clone()?, metrics))
+        });
         let this = cx.entity().downgrade();
 
-        let panes = metrics
-            .zip(layout)
-            .map(|(metrics, layout)| self.render_cell(&layout, metrics, active_pane, cx));
+        let panes =
+            layout.map(|(layout, metrics)| self.render_cell(&layout, metrics, active_pane, cx));
         let prompt = self
             .prompt
             .as_ref()
@@ -1715,6 +1728,10 @@ sleep 2
             pane_content(&tmux_view, 0, cx).contains("restored")
         })
         .await;
+
+        // A window with one pane shows no pane header.
+        assert!(cx.debug_bounds("TAB-tmux-window-0").is_some());
+        assert!(cx.debug_bounds("TAB-tmux-pane-0").is_none());
 
         // Keys go to the pane as `send-keys`, and never to the PTY as text.
         cx.simulate_keystrokes("a");

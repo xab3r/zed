@@ -420,7 +420,7 @@ While the session is attached:
 
 - The terminal tab shows the tmux icon and the name of the session.
 - Each tmux window is a nested tab. Click a nested tab to select its window. The `+` button creates a window.
-- Each tmux pane has a header that looks like a tab. Click a pane to select it.
+- In a tmux window with two or more panes, each pane has a header that looks like a tab. A window with one pane shows no pane header. Click a pane to select it.
 - The close button of a nested tab closes the window, and the close button of a pane header closes the pane. tmux stops the programs in them and does not ask for confirmation.
 - Drag a nested tab to change the order of the windows.
 - Drag a pane header to another pane to move or swap the pane. Drag it to a nested tab to move the pane to that window, or to the `+` button to move it to a new window.
@@ -492,7 +492,7 @@ With such a key sequence, Zed waits one second after `ctrl-b` for the second key
 
 - tmux 3.8 or later is necessary. With an older version, Zed detaches from the session and shows a message.
 - Windows is not supported.
-- All windows of a tmux session have the same size. A window with split panes can show empty areas, because a pane header is higher than one terminal row.
+- All windows of a tmux session have the same size. A pane header is higher than one terminal row, so a window can show empty areas when a different window has more rows of pane headers.
 - Zed does not show floating panes and pane border status lines.
 - The copy mode, the paste buffers, and the choosers of tmux are not available. Use the scrollback and the clipboard of Zed.
 - A pane does not resolve relative paths for path hyperlinks, because Zed does not track the working directory of a tmux pane.
