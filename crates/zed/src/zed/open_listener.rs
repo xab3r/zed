@@ -553,6 +553,9 @@ pub async fn open_paths_with_positions(
         .iter()
         .map(|path_with_position| path_with_position.path.clone())
         .collect::<Vec<_>>();
+    #[cfg(not(windows))]
+    let paths =
+        canonicalize_paths_outside_of_open_worktrees(paths, app_state.fs.as_ref(), cx).await;
 
     let OpenResult {
         window: multi_workspace,
@@ -1193,6 +1196,40 @@ async fn open_local_workspace(
     errored
 }
 
+/// `derive_paths_with_position` keeps symlinks in the paths, but new worktrees
+/// are opened by their canonical paths (e.g. `/private/tmp/project` for
+/// `/tmp/project` on macOS). A path that no open worktree contains is thus
+/// canonicalized, so that it can still match such a worktree.
+#[cfg(not(windows))]
+async fn canonicalize_paths_outside_of_open_worktrees(
+    paths: Vec<PathBuf>,
+    fs: &dyn Fs,
+    cx: &mut AsyncApp,
+) -> Vec<PathBuf> {
+    let mut result = Vec::with_capacity(paths.len());
+    for path in paths {
+        let is_in_open_worktree = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .any(|window| {
+                    window.read(cx).is_ok_and(|multi_workspace| {
+                        multi_workspace.workspaces().any(|workspace| {
+                            let project = workspace.read(cx).project().read(cx);
+                            project.is_local() && project.find_worktree(&path, cx).is_some()
+                        })
+                    })
+                })
+        });
+        if is_in_open_worktree {
+            result.push(path);
+        } else {
+            result.push(fs.canonicalize(&path).await.unwrap_or(path));
+        }
+    }
+    result
+}
+
 pub async fn derive_paths_with_position(
     fs: &dyn Fs,
     path_strings: impl IntoIterator<Item = impl AsRef<str>>,
@@ -1221,7 +1258,12 @@ pub async fn derive_paths_with_position(
             parsed = PathWithPosition::from_path(original_path.to_path_buf());
         }
 
-        if let Ok(canonicalized) = fs.canonicalize(&parsed.path).await {
+        // Outside of Windows, symlinks are kept: a file opened through a symlinked
+        // directory must map to the entry of the worktree that contains the symlink,
+        // the same as when it is opened from the project panel.
+        if cfg!(windows)
+            && let Ok(canonicalized) = fs.canonicalize(&parsed.path).await
+        {
             parsed.path = canonicalized;
         }
 
@@ -2077,6 +2119,128 @@ mod tests {
         .await;
 
         assert_eq!(cx.windows().len(), 2);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_open_file_through_symlink_to_outside_of_worktree(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "project": {
+                    "main.rs": "",
+                },
+                "shared": {
+                    "outside": {
+                        "file.md": "",
+                    },
+                },
+            }),
+        )
+        .await;
+        fs.insert_symlink(
+            path!("/root/project/.symlinked"),
+            PathBuf::from(path!("/root/shared/outside")),
+        )
+        .await;
+
+        open_workspace_file(
+            path!("/root/project"),
+            <_>::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        open_workspace_file(
+            path!("/root/project/.symlinked/file.md"),
+            <_>::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+
+        assert_eq!(cx.windows().len(), 1);
+        let multi_workspace = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let project = workspace.project().read(cx);
+                    let worktree_roots = project
+                        .worktrees(cx)
+                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                        .collect::<Vec<_>>();
+                    assert_eq!(worktree_roots, vec![PathBuf::from(path!("/root/project"))]);
+
+                    let project_path = workspace
+                        .active_item(cx)
+                        .and_then(|item| item.project_path(cx))
+                        .expect("the opened file has a project path");
+                    let project_worktree_id = project
+                        .worktrees(cx)
+                        .next()
+                        .map(|worktree| worktree.read(cx).id());
+                    assert_eq!(Some(project_path.worktree_id), project_worktree_id);
+                    assert_eq!(
+                        project_path.path.as_ref(),
+                        util::rel_path::rel_path(".symlinked/file.md")
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_open_file_through_symlink_to_worktree_root(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "project": {
+                    "main.rs": "",
+                },
+            }),
+        )
+        .await;
+        fs.insert_symlink(path!("/root/link"), PathBuf::from(path!("/root/project")))
+            .await;
+
+        // A new worktree is opened by its canonical path.
+        open_workspace_file(path!("/root/link"), <_>::default(), app_state.clone(), cx).await;
+        open_workspace_file(
+            path!("/root/link/main.rs"),
+            <_>::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+
+        assert_eq!(cx.windows().len(), 1);
+        let multi_workspace = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let project = workspace.project().read(cx);
+                    let worktree_roots = project
+                        .worktrees(cx)
+                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                        .collect::<Vec<_>>();
+                    assert_eq!(worktree_roots, vec![PathBuf::from(path!("/root/project"))]);
+
+                    let project_path = workspace
+                        .active_item(cx)
+                        .and_then(|item| item.project_path(cx))
+                        .expect("the opened file has a project path");
+                    assert_eq!(
+                        project_path.path.as_ref(),
+                        util::rel_path::rel_path("main.rs")
+                    );
+                });
+            })
+            .unwrap();
     }
 
     #[gpui::test]

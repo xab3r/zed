@@ -748,52 +748,88 @@ impl PathWithPosition {
 }
 
 /// Parses a path containing a position (e.g. `path:line:column`)
-/// and returns its canonicalized string representation.
+/// and returns its absolute string representation.
 ///
-/// If a part of path doesn't exist, it will canonicalize the
-/// existing part and append the non-existing part.
+/// On Windows, the path is canonicalized. If a part of path doesn't exist,
+/// it will canonicalize the existing part and append the non-existing part.
+///
+/// On other platforms, symlinks in the path are kept, so that a file opened
+/// through a symlinked directory (e.g. `project/link/file.txt`) maps to the
+/// same worktree entry as when it is opened from the project panel.
 ///
 /// This method must return an absolute path, as many zed
 /// crates assume absolute paths.
 pub fn parse_path_with_position(argument_str: &str) -> anyhow::Result<String> {
+    let path_with_position = if Path::new(argument_str).exists() {
+        PathWithPosition::from_path(PathBuf::from(argument_str))
+    } else {
+        PathWithPosition::parse_str(argument_str)
+    };
+    path_with_position
+        .map_path(|path| absolutize_path_argument(path, argument_str))
+        .map(|path_with_pos| path_with_pos.to_string(&|path| path.to_string_lossy().into_owned()))
+}
+
+#[cfg(not(windows))]
+fn absolutize_path_argument(path: PathBuf, _argument_str: &str) -> anyhow::Result<PathBuf> {
+    use anyhow::Context as _;
+    use std::path::Component;
+
+    let path = std::path::absolute(&path).context("retrieving current directory")?;
+    let components = path.components().collect::<Vec<_>>();
+    // The OS resolves `..` after a symlink relative to the symlink's target,
+    // not to the directory that contains the symlink. Removing `..` as text
+    // can thus point to a different file, so the part of the path up to the
+    // last `..` is canonicalized instead.
+    let Some(last_parent_dir_index) = components
+        .iter()
+        .rposition(|component| *component == Component::ParentDir)
+    else {
+        return Ok(components.iter().collect());
+    };
+    let (prefix, suffix) = components.split_at(last_parent_dir_index + 1);
+    let prefix = prefix.iter().collect::<PathBuf>();
+    let mut absolute_path = prefix
+        .canonicalize()
+        .with_context(|| format!("canonicalizing {prefix:?}"))?;
+    absolute_path.extend(suffix);
+    Ok(absolute_path)
+}
+
+#[cfg(windows)]
+fn absolutize_path_argument(mut path: PathBuf, argument_str: &str) -> anyhow::Result<PathBuf> {
     use anyhow::Context as _;
 
-    match Path::new(argument_str).canonicalize() {
-        Ok(existing_path) => Ok(PathWithPosition::from_path(existing_path)),
-        Err(_) => PathWithPosition::parse_str(argument_str).map_path(|mut path| {
-            let curdir = std::env::current_dir().context("retrieving current directory")?;
-            let mut children = Vec::new();
-            let root;
-            loop {
-                // canonicalize handles './', and '/'.
-                if let Ok(canonicalized) = std::fs::canonicalize(&path) {
-                    root = canonicalized;
-                    break;
-                }
-                // The comparison to `curdir` is just a shortcut
-                // since we know it is canonical. The other one
-                // is if `argument_str` is a string that starts
-                // with a name (e.g. "foo/bar").
-                if path == curdir || path == Path::new("") {
-                    root = curdir;
-                    break;
-                }
-                children.push(
-                    path.file_name()
-                        .with_context(|| format!("parsing as path with position {argument_str}"))?
-                        .to_owned(),
-                );
-                if !path.pop() {
-                    unreachable!("parsing as path with position {argument_str}");
-                }
-            }
-            Ok(children.iter().rev().fold(root, |mut path, child| {
-                path.push(child);
-                path
-            }))
-        }),
+    let curdir = std::env::current_dir().context("retrieving current directory")?;
+    let mut children = Vec::new();
+    let root;
+    loop {
+        // canonicalize handles './', and '/'.
+        if let Ok(canonicalized) = std::fs::canonicalize(&path) {
+            root = canonicalized;
+            break;
+        }
+        // The comparison to `curdir` is just a shortcut
+        // since we know it is canonical. The other one
+        // is if `argument_str` is a string that starts
+        // with a name (e.g. "foo/bar").
+        if path == curdir || path == Path::new("") {
+            root = curdir;
+            break;
+        }
+        children.push(
+            path.file_name()
+                .with_context(|| format!("parsing as path with position {argument_str}"))?
+                .to_owned(),
+        );
+        if !path.pop() {
+            unreachable!("parsing as path with position {argument_str}");
+        }
     }
-    .map(|path_with_pos| path_with_pos.to_string(&|path| path.to_string_lossy().into_owned()))
+    Ok(children.iter().rev().fold(root, |mut path, child| {
+        path.push(child);
+        path
+    }))
 }
 
 #[derive(Clone)]
