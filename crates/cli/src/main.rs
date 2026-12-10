@@ -342,15 +342,23 @@ mod tests {
         let target_path = temp_tree.path().join("target.txt");
         let symlink_path = temp_tree.path().join("symlink.txt");
         std::os::unix::fs::symlink(&target_path, &symlink_path).unwrap();
+        let expected = symlink_path.to_string_lossy();
 
         // Absolute path
         let result = parse_path_with_position(symlink_path.to_str().unwrap()).unwrap();
-        assert_eq!(result, target_path.to_string_lossy());
+        assert_eq!(result, expected);
 
         // Relative path
         let result =
             with_cwd(temp_tree.path(), || parse_path_with_position("symlink.txt")).unwrap();
-        assert_eq!(result, target_path.to_string_lossy());
+        assert_eq!(result, expected);
+
+        // Relative path with position
+        let result = with_cwd(temp_tree.path(), || {
+            parse_path_with_position("symlink.txt:3:5")
+        })
+        .unwrap();
+        assert_eq!(result, format!("{expected}:3:5"));
     }
 
     #[cfg(not(windows))]
@@ -364,17 +372,15 @@ mod tests {
                             "file.txt": "",
         }}}}}));
 
-        let target_file_path = temp_tree.path().join("some/dir/ec/tory/file.txt");
-        let expected = target_file_path.to_string_lossy();
-
         let dir_path = temp_tree.path().join("some/dir");
         let symlink_path = temp_tree.path().join("symlink");
         std::os::unix::fs::symlink(&dir_path, &symlink_path).unwrap();
 
+        let symlinked_file_path = symlink_path.join("ec/tory/file.txt");
+        let expected = symlinked_file_path.to_string_lossy();
+
         // Absolute path
-        let result =
-            parse_path_with_position(symlink_path.join("ec/tory/file.txt").to_str().unwrap())
-                .unwrap();
+        let result = parse_path_with_position(symlinked_file_path.to_str().unwrap()).unwrap();
         assert_eq!(result, expected);
 
         // Relative path
@@ -383,6 +389,60 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, expected);
+
+        // Relative path with `.` components
+        let result = with_cwd(temp_tree.path(), || {
+            parse_path_with_position("./symlink/./ec/tory/file.txt")
+        })
+        .unwrap();
+        assert_eq!(result, expected);
+
+        // Non-existing file in a symlinked directory
+        let result = with_cwd(temp_tree.path(), || {
+            parse_path_with_position("symlink/ec/tory/new.txt")
+        })
+        .unwrap();
+        assert_eq!(
+            result,
+            symlink_path.join("ec/tory/new.txt").to_string_lossy()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_parse_parent_dir_after_symlink() {
+        let temp_tree = TempTree::new(json!({
+            "project": {},
+            "shared": {
+                "outside": {
+                    "file.txt": "",
+                },
+                "sibling.txt": "",
+            },
+        }));
+        let project_path = temp_tree.path().join("project");
+        let symlink_path = project_path.join("link");
+        std::os::unix::fs::symlink(temp_tree.path().join("shared/outside"), &symlink_path).unwrap();
+
+        // The OS resolves `..` relative to the target of the symlink.
+        let result = with_cwd(&project_path, || {
+            parse_path_with_position("link/../sibling.txt")
+        })
+        .unwrap();
+        assert_eq!(
+            result,
+            temp_tree
+                .path()
+                .join("shared/sibling.txt")
+                .to_string_lossy()
+        );
+
+        // Symlinks after the last `..` are kept.
+        let result = with_cwd(&project_path, || {
+            parse_path_with_position("../project/link/file.txt")
+        })
+        .unwrap();
+        assert_eq!(result, symlink_path.join("file.txt").to_string_lossy());
     }
 }
 
@@ -836,8 +896,13 @@ fn send_to_current_instance(ipc_url: &str) -> bool {
                 return false;
             };
             let mut bytes_written = 0;
-            let sent =
-                WriteFile(pipe, Some(ipc_url.as_bytes()), Some(&mut bytes_written), None).is_ok();
+            let sent = WriteFile(
+                pipe,
+                Some(ipc_url.as_bytes()),
+                Some(&mut bytes_written),
+                None,
+            )
+            .is_ok();
             let _ = CloseHandle(pipe);
             sent
         }
