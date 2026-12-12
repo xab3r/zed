@@ -9405,6 +9405,26 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_startup_classic_folder_request_opens_only_that_folder(cx: &mut TestAppContext) {
+        let app_state = save_project_and_other_session(cx).await;
+        let (request, _cli) =
+            terminal_cli_request(&[path!("/project")], cli::OpenBehavior::Classic);
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx)
+                .into_iter()
+                .map(|(roots, _)| roots)
+                .collect::<Vec<_>>(),
+            vec![vec![PathBuf::from(path!("/project"))]]
+        );
+        assert_eq!(
+            cli_environment_of(path!("/project"), cx),
+            Some("cli".to_owned())
+        );
+    }
+
+    #[gpui::test]
     async fn test_startup_new_window_request_for_a_restored_folder_and_a_file_in_it_opens_it_once(
         cx: &mut TestAppContext,
     ) {

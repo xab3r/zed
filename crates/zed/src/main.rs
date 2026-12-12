@@ -1162,7 +1162,10 @@ struct RequestedPaths {
 
 impl RequestedPaths {
     fn of_request(request: &OpenRequest) -> Option<Self> {
+        // `--classic` keeps the pre-sidebar startup: open only the requested paths, without the
+        // windows of the last session.
         let opens_local_paths = request.kind.is_none()
+            && request.open_behavior != Some(cli::OpenBehavior::Classic)
             && request.remote_connection.is_none()
             && request.open_channel_notes.is_empty()
             && request.join_channel.is_none()
@@ -1196,7 +1199,7 @@ impl RequestedPaths {
         else {
             return None;
         };
-        if *wait {
+        if *wait || *open_behavior == cli::OpenBehavior::Classic {
             return None;
         }
         if !urls.is_empty() {
