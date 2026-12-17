@@ -690,7 +690,7 @@ impl Item for Editor {
             if newest_selection.head() == offset && !was_folded(cx) && !buffer_was_folded(cx) {
                 false
             } else {
-                self.set_scroll_anchor(scroll_anchor, window, cx);
+                self.set_scroll_anchor_animated(scroll_anchor, window, cx);
                 self.change_selections(
                     SelectionEffects::default().nav_history(false).unfold(),
                     window,
@@ -906,6 +906,7 @@ impl Item for Editor {
     fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let selection = self.selections.newest_anchor();
         self.push_to_nav_history(selection.head(), None, true, false, cx);
+        self.scroll_manager.set_scroll_position_presented(false);
     }
 
     fn workspace_deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {

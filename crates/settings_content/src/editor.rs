@@ -110,6 +110,15 @@ pub struct EditorSettingsContent {
     /// Default: 4.0
     #[serde(serialize_with = "crate::serialize_optional_f32_with_two_decimal_places")]
     pub fast_scroll_sensitivity: Option<f32>,
+    /// Time multiplier of the scroll animation for keyboard scrolling in the editor.
+    /// The animation lasts 200 ms multiplied by this value, for all scroll distances.
+    /// A lower value makes the scroll faster, and a value of 0 makes the scroll
+    /// instant, with no animation. Mouse wheel and trackpad scrolling do not use
+    /// this setting.
+    ///
+    /// Default: 0.0
+    #[serde(serialize_with = "crate::serialize_optional_f32_with_two_decimal_places")]
+    pub scroll_speed: Option<f32>,
     /// Settings for sticking scopes to the top of the editor.
     ///
     /// Default: sticky scroll is disabled

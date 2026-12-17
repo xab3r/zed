@@ -8903,6 +8903,22 @@ impl Element for EditorElement {
                     });
 
                     let mut scroll_position = snapshot.scroll_position();
+                    let scroll_animation_time = cx.background_executor().now();
+                    let scroll_animation_offset = self
+                        .editor
+                        .read(cx)
+                        .scroll_manager
+                        .scroll_animation_offset(scroll_animation_time, cx);
+                    if let Some(scroll_animation_offset) = scroll_animation_offset {
+                        // An animated scroll can start with a destination after the end of the
+                        // document, so the position in transit needs the same limit.
+                        let max_animated_scroll_top = max_scroll_top.max(scroll_position.y);
+                        scroll_position.x = (scroll_position.x + scroll_animation_offset.x).max(0.);
+                        scroll_position.y = (scroll_position.y + scroll_animation_offset.y)
+                            .max(0.)
+                            .min(max_animated_scroll_top);
+                        window.request_animation_frame();
+                    }
                     if !line_height.is_zero() {
                         scroll_position.y = window
                             .pixel_snap_f64(scroll_position.y * f64::from(line_height))
@@ -9557,7 +9573,16 @@ impl Element for EditorElement {
                             )
                         {
                             scroll_position.x = new_scroll_position.x;
+                            if let Some(scroll_animation_offset) = editor
+                                .scroll_manager
+                                .scroll_animation_offset(scroll_animation_time, cx)
+                            {
+                                scroll_position.x =
+                                    (scroll_position.x + scroll_animation_offset.x).max(0.);
+                                window.request_animation_frame();
+                            }
                         }
+                        editor.scroll_manager.set_scroll_position_presented(true);
                     });
 
                     if !em_layout_width.is_zero() {
@@ -9575,11 +9600,19 @@ impl Element for EditorElement {
                         && EditorSettings::get_global(cx).sticky_scroll.enabled
                     {
                         let relative = self.editor.read(cx).relative_line_numbers(cx);
+                        // During a scroll animation, the headers must agree with the rows in
+                        // transit and not with the rows at the destination.
+                        let sticky_scroll_top = if scroll_animation_offset.is_some() {
+                            scroll_position.y
+                        } else {
+                            snapshot.scroll_position().y
+                        };
                         self.layout_sticky_headers(
                             &snapshot,
                             editor_width,
                             is_row_soft_wrapped,
                             line_height,
+                            sticky_scroll_top,
                             scroll_pixel_position,
                             content_origin,
                             &gutter_dimensions,

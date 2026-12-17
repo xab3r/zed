@@ -63,9 +63,16 @@ pub(super) struct StickyHeaderLine {
 }
 
 impl EditorElement {
+    #[cfg(test)]
     pub(crate) fn sticky_headers(editor: &Editor, snapshot: &EditorSnapshot) -> Vec<StickyHeader> {
-        let scroll_top = snapshot.scroll_position().y;
+        Self::sticky_headers_for_scroll_top(editor, snapshot, snapshot.scroll_position().y)
+    }
 
+    fn sticky_headers_for_scroll_top(
+        editor: &Editor,
+        snapshot: &EditorSnapshot,
+        scroll_top: ScrollOffset,
+    ) -> Vec<StickyHeader> {
         let mut end_rows = Vec::<DisplayRow>::new();
         let mut rows = Vec::<StickyHeader>::new();
 
@@ -232,6 +239,7 @@ impl EditorElement {
         editor_width: Pixels,
         is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
         line_height: Pixels,
+        scroll_top: ScrollOffset,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
         content_origin: gpui::Point<Pixels>,
         gutter_dimensions: &GutterDimensions,
@@ -246,7 +254,7 @@ impl EditorElement {
             .show_line_numbers
             .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers);
 
-        let rows = Self::sticky_headers(self.editor.read(cx), snapshot);
+        let rows = Self::sticky_headers_for_scroll_top(self.editor.read(cx), snapshot, scroll_top);
 
         let mut lines = Vec::<StickyHeaderLine>::new();
 
