@@ -326,6 +326,8 @@ TBD: Centered layout related settings
   "scroll_sensitivity": 1.0,
   // Scroll sensitivity multiplier for fast scrolling (hold alt while scrolling)
   "fast_scroll_sensitivity": 4.0,
+  // Time multiplier of the scroll animation for keyboard scrolling (lower is faster, 0 is instant)
+  "scroll_speed": 0.0,
 ```
 
 ### Editor Tabs

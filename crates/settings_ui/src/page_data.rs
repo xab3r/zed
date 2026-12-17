@@ -2029,7 +2029,7 @@ fn editor_page() -> SettingsPage {
         ]
     }
 
-    fn scrolling_section() -> [SettingsPageItem; 10] {
+    fn scrolling_section() -> [SettingsPageItem; 11] {
         [
             SettingsPageItem::SectionHeader("Scrolling"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -2119,6 +2119,20 @@ fn editor_page() -> SettingsPage {
                     },
                     write: |settings_content, value, _| {
                         settings_content.editor.fast_scroll_sensitivity = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Scroll Speed",
+                description: "Time multiplier of the scroll animation for keyboard scrolling. The animation lasts 200 ms multiplied by this value. A lower value makes the scroll faster, and a value of 0 makes the scroll instant.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("scroll_speed"),
+                    pick: |settings_content| settings_content.editor.scroll_speed.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.editor.scroll_speed = value;
                     },
                 }),
                 metadata: None,

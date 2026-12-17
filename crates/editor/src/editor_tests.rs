@@ -3974,6 +3974,172 @@ async fn test_scroll_page_up_page_down(cx: &mut TestAppContext) {
     });
 }
 
+#[track_caller]
+fn assert_drawn_scroll_top(cx: &mut EditorTestContext, expected_scroll_top: f64) {
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    let drawn_scroll_top = cx.update_editor(|editor, _, _| {
+        editor
+            .last_position_map
+            .as_ref()
+            .map(|position_map| position_map.scroll_position.y)
+    });
+    let Some(drawn_scroll_top) = drawn_scroll_top else {
+        panic!("the editor was not drawn");
+    };
+    // The element aligns the scroll position to device pixels.
+    assert!(
+        (drawn_scroll_top - expected_scroll_top).abs() < 0.1,
+        "the drawn scroll top is {drawn_scroll_top}, but the expected value is {expected_scroll_top}"
+    );
+}
+
+#[gpui::test]
+async fn test_keyboard_scroll_animation(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    // A value of 2 makes the animation last 400 ms: a higher value is a slower scroll.
+    update_test_editor_settings(cx, &|settings| {
+        settings.scroll_speed = Some(2.0);
+    });
+    let mut cx = EditorTestContext::new(cx).await;
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    let window = cx.window;
+    cx.simulate_window_resize(window, size(px(1000.), 10. * line_height));
+
+    let text = (0..100)
+        .map(|row| format!("line {row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.set_state(&format!("ˇ{text}"));
+    assert_drawn_scroll_top(&mut cx, 0.);
+
+    cx.update_editor(|editor, window, cx| {
+        for _ in 0..5 {
+            editor.scroll_screen(&ScrollAmount::Line(1.), window, cx);
+        }
+        assert_eq!(
+            editor.snapshot(window, cx).scroll_position(),
+            gpui::Point::new(0., 5.)
+        );
+        let now = cx.background_executor().now();
+        assert_eq!(
+            editor.scroll_manager.scroll_animation_offset(now, cx),
+            Some(gpui::Point::new(0., -5.)),
+            "five scrolls in one frame must become one animation of five lines"
+        );
+    });
+
+    assert_drawn_scroll_top(&mut cx, 0.);
+    cx.executor().advance_clock(Duration::from_millis(200));
+    assert_drawn_scroll_top(&mut cx, 4.375);
+    cx.executor().advance_clock(Duration::from_millis(200));
+    assert_drawn_scroll_top(&mut cx, 5.);
+    cx.update_editor(|editor, _, cx| {
+        let now = cx.background_executor().now();
+        assert_eq!(editor.scroll_manager.scroll_animation_offset(now, cx), None);
+    });
+
+    cx.update_editor(|editor, window, cx| {
+        editor.scroll_screen(&ScrollAmount::Line(5.), window, cx);
+        let now = cx.background_executor().now();
+        assert!(
+            editor
+                .scroll_manager
+                .scroll_animation_offset(now, cx)
+                .is_some()
+        );
+
+        // This is the path of the mouse wheel and the trackpad.
+        editor.scroll(gpui::Point::new(0., 20.), window, cx);
+        assert_eq!(editor.scroll_manager.scroll_animation_offset(now, cx), None);
+        assert_eq!(
+            editor.snapshot(window, cx).scroll_position(),
+            gpui::Point::new(0., 20.)
+        );
+    });
+    assert_drawn_scroll_top(&mut cx, 20.);
+}
+
+#[gpui::test]
+async fn test_keyboard_scroll_animation_is_disabled_by_default(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    let window = cx.window;
+    cx.simulate_window_resize(window, size(px(1000.), 10. * line_height));
+
+    let text = (0..100)
+        .map(|row| format!("line {row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.set_state(&format!("ˇ{text}"));
+    assert_drawn_scroll_top(&mut cx, 0.);
+
+    cx.update_editor(|editor, window, cx| {
+        editor.scroll_screen(&ScrollAmount::Line(5.), window, cx);
+        let now = cx.background_executor().now();
+        assert_eq!(editor.scroll_manager.scroll_animation_offset(now, cx), None);
+    });
+    assert_drawn_scroll_top(&mut cx, 5.);
+}
+
+#[gpui::test]
+async fn test_autoscroll_uses_keyboard_scroll_animation(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    update_test_editor_settings(cx, &|settings| {
+        settings.scroll_speed = Some(1.0);
+    });
+    let mut cx = EditorTestContext::new(cx).await;
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    let window = cx.window;
+    cx.simulate_window_resize(window, size(px(1000.), 10. * line_height));
+
+    let text = (0..100)
+        .map(|row| format!("line {row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.set_state(&format!("ˇ{text}"));
+    assert_drawn_scroll_top(&mut cx, 0.);
+
+    cx.update_editor(|editor, window, cx| {
+        editor.move_to_end(&MoveToEnd, window, cx);
+    });
+    // The frame that does the autoscroll starts the animation, so it draws the old position.
+    assert_drawn_scroll_top(&mut cx, 0.);
+    let (destination_scroll_top, is_animated) = cx.update_editor(|editor, window, cx| {
+        let now = cx.background_executor().now();
+        (
+            editor.snapshot(window, cx).scroll_position().y,
+            editor
+                .scroll_manager
+                .scroll_animation_offset(now, cx)
+                .is_some(),
+        )
+    });
+    assert!(destination_scroll_top > 0.);
+    assert!(is_animated);
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    assert_drawn_scroll_top(&mut cx, destination_scroll_top);
+}
+
 #[gpui::test]
 async fn test_newest_selection_on_screen_with_multibyte_chars(cx: &mut TestAppContext) {
     init_test(cx, |_| {});

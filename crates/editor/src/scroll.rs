@@ -20,12 +20,16 @@ use language::language_settings::{AllLanguageSettings, SoftWrap};
 use language::{Bias, Point};
 pub use scroll_amount::ScrollAmount;
 use settings::Settings;
-use std::{cmp::Ordering, time::Duration};
+use std::{
+    cmp::Ordering,
+    time::{Duration, Instant},
+};
 use ui::scrollbars::ScrollbarAutoHide;
 use util::ResultExt;
 use workspace::{ItemId, WorkspaceId};
 
 const SCROLLBAR_SHOW_INTERVAL: Duration = Duration::from_secs(1);
+const SCROLL_ANIMATION_BASE_DURATION: Duration = Duration::from_millis(200);
 
 pub struct WasScrolled(pub(crate) bool);
 
@@ -61,6 +65,28 @@ impl ScrollAnchor {
     }
 }
 
+/// The scroll anchor always holds the destination of a scroll. During an animation, only the
+/// element adds this offset to the position that it draws. Cursor movement and autoscroll
+/// thus see the final position immediately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollAnimation {
+    start_offset: gpui::Point<ScrollOffset>,
+    started_at: Instant,
+    duration: Duration,
+}
+
+impl ScrollAnimation {
+    fn offset_at(&self, now: Instant) -> Option<gpui::Point<ScrollOffset>> {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed >= self.duration {
+            return None;
+        }
+        let remaining = 1. - elapsed.as_secs_f64() / self.duration.as_secs_f64();
+        let remaining = remaining * remaining * remaining;
+        Some(self.start_offset.map(|offset| offset * remaining))
+    }
+}
+
 /// In the split diff view, the two sides share a ScrollAnchor using this struct.
 /// Either side can set a ScrollAnchor that points to its own multibuffer, and we store the ID of the display map
 /// that the last-written anchor came from so that we know how to resolve it to a DisplayPoint.
@@ -70,6 +96,8 @@ impl ScrollAnchor {
 pub struct SharedScrollAnchor {
     pub scroll_anchor: ScrollAnchor,
     pub display_map_id: Option<EntityId>,
+    /// Stored here so that the two sides of a split diff move together.
+    pub scroll_animation: Option<ScrollAnimation>,
 }
 
 impl SharedScrollAnchor {
@@ -163,6 +191,9 @@ pub struct ScrollManager {
     visible_column_count: Option<f64>,
     forbid_vertical_scroll: bool,
     minimap_thumb_state: Option<ScrollbarThumbState>,
+    /// False until the element draws the scroll position, and again after the editor goes out
+    /// of view. An animation from a position that the user did not see must not start.
+    scroll_position_presented: bool,
     _save_scroll_position_task: Task<()>,
 }
 
@@ -171,6 +202,7 @@ impl ScrollManager {
         let anchor = cx.new(|_| SharedScrollAnchor {
             scroll_anchor: ScrollAnchor::new(),
             display_map_id: None,
+            scroll_animation: None,
         });
         ScrollManager {
             vertical_scroll_margin: EditorSettings::get_global(cx).vertical_scroll_margin,
@@ -186,6 +218,7 @@ impl ScrollManager {
             visible_column_count: None,
             forbid_vertical_scroll: false,
             minimap_thumb_state: None,
+            scroll_position_presented: false,
             _save_scroll_position_task: Task::ready(()),
         }
     }
@@ -279,6 +312,7 @@ impl ScrollManager {
         self.anchor = cx.new(|_| SharedScrollAnchor {
             scroll_anchor,
             display_map_id: Some(snapshot.display_map_id),
+            scroll_animation: None,
         });
     }
 
@@ -302,6 +336,20 @@ impl ScrollManager {
         pos
     }
 
+    /// Returns the distance from the scroll position to the position that the element must
+    /// draw at `now`, or `None` when no scroll animation is in progress.
+    pub(crate) fn scroll_animation_offset(
+        &self,
+        now: Instant,
+        cx: &App,
+    ) -> Option<gpui::Point<ScrollOffset>> {
+        self.anchor.read(cx).scroll_animation?.offset_at(now)
+    }
+
+    pub(crate) fn set_scroll_position_presented(&mut self, presented: bool) {
+        self.scroll_position_presented = presented;
+    }
+
     fn set_scroll_position(
         &mut self,
         scroll_position: gpui::Point<ScrollOffset>,
@@ -309,6 +357,7 @@ impl ScrollManager {
         scroll_beyond_last_line: ScrollBeyondLastLine,
         local: bool,
         autoscroll: bool,
+        animation_duration: Option<Duration>,
         workspace_id: Option<WorkspaceId>,
         window: &mut Window,
         cx: &mut Context<Editor>,
@@ -356,12 +405,16 @@ impl ScrollManager {
             scroll_top_buffer_point.row,
             local,
             autoscroll,
+            animation_duration,
             workspace_id,
             window,
             cx,
         )
     }
 
+    /// When `animation_duration` is `Some`, the element moves from the position that is on
+    /// screen now to the new anchor in that time. When it is `None`, the element shows the
+    /// new anchor at once and an animation that is in progress stops.
     fn set_anchor(
         &mut self,
         anchor: ScrollAnchor,
@@ -369,6 +422,7 @@ impl ScrollManager {
         top_row: u32,
         local: bool,
         autoscroll: bool,
+        animation_duration: Option<Duration>,
         workspace_id: Option<WorkspaceId>,
         window: &mut Window,
         cx: &mut Context<Editor>,
@@ -383,6 +437,15 @@ impl ScrollManager {
             anchor
         };
 
+        let now = cx.background_executor().now();
+        // This must be read before `scroll_max_x` is cleared, because that limit is a part of
+        // the position that is on screen.
+        let animation_start = animation_duration.map(|duration| {
+            let position = self.scroll_position(display_map, cx);
+            let offset = self.scroll_animation_offset(now, cx).unwrap_or_default();
+            (position + offset, duration)
+        });
+
         self.scroll_max_x.take();
         self.autoscroll_request.take();
 
@@ -394,7 +457,20 @@ impl ScrollManager {
         self.anchor.update(cx, |shared, _| {
             shared.scroll_anchor = adjusted_anchor;
             shared.display_map_id = Some(display_map.display_map_id);
+            shared.scroll_animation = None;
         });
+        if let Some((start_position, duration)) = animation_start {
+            let start_offset = start_position - self.scroll_position(display_map, cx);
+            if start_offset != gpui::Point::default() {
+                self.anchor.update(cx, |shared, _| {
+                    shared.scroll_animation = Some(ScrollAnimation {
+                        start_offset,
+                        started_at: now,
+                        duration,
+                    });
+                });
+            }
+        }
         cx.emit(EditorEvent::ScrollPositionChanged { local, autoscroll });
         self.show_scrollbars(window, cx);
         if let Some(workspace_id) = workspace_id {
@@ -642,7 +718,15 @@ impl Editor {
         }
         let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
         let position = self.scroll_manager.scroll_position(&display_map, cx) + delta.map(f64::from);
-        self.set_scroll_position_taking_display_map(position, true, false, display_map, window, cx);
+        self.set_scroll_position_taking_display_map(
+            position,
+            true,
+            false,
+            false,
+            display_map,
+            window,
+            cx,
+        );
     }
 
     pub fn set_scroll_position(
@@ -659,6 +743,23 @@ impl Editor {
         self.set_scroll_position_internal(position, true, false, window, cx)
     }
 
+    /// Does the same as `set_scroll_position`, but the view moves to the position with the
+    /// keyboard scroll animation when the `scroll_speed` setting enables it.
+    pub(crate) fn set_scroll_position_animated(
+        &mut self,
+        scroll_position: gpui::Point<ScrollOffset>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WasScrolled {
+        let mut position = scroll_position;
+        if self.scroll_manager.forbid_vertical_scroll {
+            let current_position = self.scroll_position(cx);
+            position.y = current_position.y;
+        }
+        let map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
+        self.set_scroll_position_taking_display_map(position, true, false, true, map, window, cx)
+    }
+
     /// Scrolls so that `row` is at the top of the editor view.
     pub fn set_scroll_top_row(
         &mut self,
@@ -671,7 +772,7 @@ impl Editor {
         let new_screen_top = new_screen_top.to_offset(&snapshot, Bias::Left);
         let new_anchor = snapshot.buffer_snapshot().anchor_before(new_screen_top);
 
-        self.set_scroll_anchor(
+        self.set_scroll_anchor_animated(
             ScrollAnchor {
                 anchor: new_anchor,
                 offset: Default::default(),
@@ -694,6 +795,7 @@ impl Editor {
             scroll_position,
             local,
             autoscroll,
+            local && autoscroll,
             map,
             window,
             cx,
@@ -707,6 +809,7 @@ impl Editor {
         scroll_position: gpui::Point<ScrollOffset>,
         local: bool,
         autoscroll: bool,
+        animate: bool,
         display_map: DisplaySnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -724,16 +827,39 @@ impl Editor {
             scroll_position
         };
         let scroll_beyond_last_line = self.scroll_beyond_last_line(cx);
+        let animation_duration = if animate {
+            self.scroll_animation_duration(cx)
+        } else {
+            None
+        };
         self.scroll_manager.set_scroll_position(
             adjusted_position,
             &display_map,
             scroll_beyond_last_line,
             local,
             autoscroll,
+            animation_duration,
             workspace_id,
             window,
             cx,
         )
+    }
+
+    /// Returns the duration of the keyboard scroll animation, or `None` when a scroll of this
+    /// editor must not be animated.
+    fn scroll_animation_duration(&self, cx: &App) -> Option<Duration> {
+        if !self.mode.is_full()
+            || !self.scroll_manager.scroll_position_presented
+            || cx.reduce_motion()
+        {
+            return None;
+        }
+        let scroll_speed = f64::from(EditorSettings::get_global(cx).scroll_speed);
+        if scroll_speed <= 0. {
+            return None;
+        }
+        Duration::try_from_secs_f64(SCROLL_ANIMATION_BASE_DURATION.as_secs_f64() * scroll_speed)
+            .ok()
     }
 
     pub fn scroll_position(&self, cx: &mut Context<Self>) -> gpui::Point<ScrollOffset> {
@@ -747,6 +873,27 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_scroll_anchor_internal(scroll_anchor, false, window, cx);
+    }
+
+    /// Does the same as `set_scroll_anchor`, but the view moves to the anchor with the
+    /// keyboard scroll animation when the `scroll_speed` setting enables it.
+    pub(crate) fn set_scroll_anchor_animated(
+        &mut self,
+        scroll_anchor: ScrollAnchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_scroll_anchor_internal(scroll_anchor, true, window, cx);
+    }
+
+    fn set_scroll_anchor_internal(
+        &mut self,
+        scroll_anchor: ScrollAnchor,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         hide_hover(self, cx);
         let workspace_id = self.workspace.as_ref().and_then(|workspace| workspace.1);
         let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
@@ -754,12 +901,18 @@ impl Editor {
             .anchor
             .to_point(&self.buffer().read(cx).snapshot(cx))
             .row;
+        let animation_duration = if animate {
+            self.scroll_animation_duration(cx)
+        } else {
+            None
+        };
         self.scroll_manager.set_anchor(
             scroll_anchor,
             &display_map,
             top_row,
             true,
             false,
+            animation_duration,
             workspace_id,
             window,
             cx,
@@ -787,6 +940,7 @@ impl Editor {
             top_row,
             false,
             false,
+            None,
             workspace_id,
             window,
             cx,
@@ -846,7 +1000,7 @@ impl Editor {
                 amount.columns(visible_column_count),
                 amount.lines(visible_line_count),
             );
-        self.set_scroll_position(new_position, window, cx);
+        self.set_scroll_position_animated(new_position, window, cx);
     }
 
     pub fn scroll_screen_with_cursor_margin(
@@ -976,6 +1130,62 @@ impl Editor {
                 anchor: top_anchor,
             };
             self.set_scroll_anchor(scroll_anchor, window, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scroll_animation_offset() {
+        let started_at = Instant::now();
+        let animation = ScrollAnimation {
+            start_offset: point(8., -16.),
+            started_at,
+            duration: Duration::from_millis(200),
+        };
+
+        assert_eq!(animation.offset_at(started_at), Some(point(8., -16.)));
+        assert_eq!(
+            animation.offset_at(started_at + Duration::from_millis(100)),
+            Some(point(1., -2.))
+        );
+        assert_eq!(
+            animation.offset_at(started_at + Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(
+            animation.offset_at(started_at + Duration::from_secs(10)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_scroll_animation_offset_decreases_for_all_distances() {
+        let started_at = Instant::now();
+        for distance in [1., 40., 100_000.] {
+            let animation = ScrollAnimation {
+                start_offset: point(0., distance),
+                started_at,
+                duration: Duration::from_millis(200),
+            };
+            let mut previous_offset = distance;
+            for elapsed_milliseconds in 1..200 {
+                let offset = animation
+                    .offset_at(started_at + Duration::from_millis(elapsed_milliseconds))
+                    .map(|offset| offset.y);
+                let Some(offset) = offset else {
+                    panic!("the animation of distance {distance} stopped too early");
+                };
+                assert!(offset > 0. && offset < previous_offset);
+                previous_offset = offset;
+            }
+            assert_eq!(
+                animation.offset_at(started_at + Duration::from_millis(200)),
+                None
+            );
         }
     }
 }

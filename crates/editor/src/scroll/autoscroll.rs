@@ -158,7 +158,18 @@ impl Editor {
         }
 
         let editor_was_scrolled = if original_y != scroll_position.y {
-            self.set_scroll_position(scroll_position, window, cx)
+            // An animated scroll can have a destination after the end of the document. This
+            // correction must continue that animation, or the view jumps to the end.
+            let now = cx.background_executor().now();
+            if self
+                .scroll_manager
+                .scroll_animation_offset(now, cx)
+                .is_some()
+            {
+                self.set_scroll_position_animated(scroll_position, window, cx)
+            } else {
+                self.set_scroll_position(scroll_position, window, cx)
+            }
         } else {
             WasScrolled(false)
         };
@@ -388,11 +399,44 @@ impl Editor {
         let scroll_width = ScrollOffset::from(scroll_width);
 
         let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
+        let mut scroll_position = self.scroll_manager.scroll_position(&display_map, cx);
+
+        // During a scroll animation, `layouts` holds the rows that are in transit. The
+        // selections are in the rows at the destination, so those rows are the visible ones here,
+        // and a row that has no layout gets its own layout.
+        let now = cx.background_executor().now();
+        let scroll_is_animated = self
+            .scroll_manager
+            .scroll_animation_offset(now, cx)
+            .is_some();
+        let max_row = display_map.max_point().row();
+        let visible_start_row = if scroll_is_animated {
+            cmp::min(DisplayRow(scroll_position.y as u32), max_row)
+        } else {
+            start_row
+        };
+        let text_layout_details = scroll_is_animated.then(|| self.text_layout_details(window, cx));
+        let x_for_column = |row: DisplayRow, column: u32| -> Pixels {
+            let layout = row
+                .0
+                .checked_sub(start_row.0)
+                .and_then(|index| layouts.get(index as usize));
+            match (layout, text_layout_details.as_ref()) {
+                (Some(layout), _) => layout.x_for_index(column as usize),
+                (None, Some(text_layout_details)) => display_map
+                    .x_for_display_point(DisplayPoint::new(row, column), text_layout_details),
+                (None, None) => Pixels::ZERO,
+            }
+        };
+
         // Horizontal autoscroll only needs selections whose head is visible.
-        let visible_end_row = DisplayRow(start_row.0 + layouts.len() as u32);
-        let visible_range = display_map
-            .buffer_snapshot()
-            .anchor_before(DisplayPoint::new(start_row, 0).to_offset(&display_map, Bias::Left))
+        let visible_end_row = DisplayRow(cmp::min(
+            visible_start_row.0 + layouts.len() as u32,
+            max_row.next_row().0,
+        ));
+        let visible_range = display_map.buffer_snapshot().anchor_before(
+            DisplayPoint::new(visible_start_row, 0).to_offset(&display_map, Bias::Left),
+        )
             ..display_map.buffer_snapshot().anchor_after(
                 DisplayPoint::new(visible_end_row, 0).to_offset(&display_map, Bias::Right),
             );
@@ -400,7 +444,6 @@ impl Editor {
             .selections
             .disjoint_in_range::<Point>(visible_range, &display_map);
         selections.extend(self.selections.pending::<Point>(&display_map));
-        let mut scroll_position = self.scroll_manager.scroll_position(&display_map, cx);
 
         let mut target_left;
         let mut target_right: f64;
@@ -413,9 +456,7 @@ impl Editor {
             target_right = 0.;
             for selection in selections {
                 let head = selection.head().to_display_point(&display_map);
-                if head.row() >= start_row
-                    && head.row() < DisplayRow(start_row.0 + layouts.len() as u32)
-                {
+                if head.row() >= visible_start_row && head.row() < visible_end_row {
                     let row_line_len = display_map.line_len(head.row());
                     let start_dp = selection.start.to_display_point(&display_map);
                     let end_dp = selection.end.to_display_point(&display_map);
@@ -434,13 +475,11 @@ impl Editor {
                         },
                     );
 
-                    let layout = &layouts[head.row().minus(start_row) as usize];
-
                     let mut candidate_left = ScrollOffset::from(
-                        layout.x_for_index(start_column as usize) + self.gutter_dimensions.margin,
+                        x_for_column(head.row(), start_column) + self.gutter_dimensions.margin,
                     );
                     let mut candidate_right =
-                        ScrollOffset::from(layout.x_for_index(end_column as usize)) + em_advance;
+                        ScrollOffset::from(x_for_column(head.row(), end_column)) + em_advance;
 
                     // If the full selection span (with the same padding used below) doesn't
                     // fit in the viewport, fall back to just tracking the cursor (head)
@@ -449,11 +488,10 @@ impl Editor {
                         let head_column = head.column();
                         let head_column_clamped = cmp::min(row_line_len, head_column);
                         candidate_left = ScrollOffset::from(
-                            layout.x_for_index(head_column as usize)
-                                + self.gutter_dimensions.margin,
+                            x_for_column(head.row(), head_column) + self.gutter_dimensions.margin,
                         );
                         candidate_right =
-                            ScrollOffset::from(layout.x_for_index(head_column_clamped as usize))
+                            ScrollOffset::from(x_for_column(head.row(), head_column_clamped))
                                 + em_advance;
                     }
 
