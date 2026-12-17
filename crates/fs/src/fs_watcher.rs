@@ -75,7 +75,13 @@ pub(crate) async fn watch(
                 target = SanitizedPath::new(&canonical).as_path().to_path_buf();
             }
         }
-        watcher.add(&target).ok();
+        // The watch of `path` is made on its canonical path, so it covers an
+        // existing target, and a second registration would report each event
+        // twice, once for each spelling. A missing target is added, so that it
+        // is watched once it is created.
+        if !fs.path_exists(&target) {
+            watcher.add(&target).log_err();
+        }
         // Skipped for poll watchers: PollWatcher::watch() recursively scans
         // at registration, blocking on large virtual filesystem mounts
         if let Some(parent) = target.parent()
@@ -121,6 +127,8 @@ pub struct FsWatcher {
 struct FsWatcherRegistration {
     id: WatcherRegistrationId,
     os_watcher: Arc<OsWatcher>,
+    watched_path: Arc<SanitizedPath>,
+    watched_key: WatchKey,
 }
 
 impl FsWatcher {
@@ -152,8 +160,8 @@ impl FsWatcher {
             log::trace!("path to watch is already registered: {path:?}");
             return existing.os_watcher.rewatch_if_stale(
                 &mut existing.os_watcher.state.lock(),
-                SanitizedPath::new(&path),
-                &key,
+                &existing.watched_path,
+                &existing.watched_key,
             );
         }
         match register_existing_path(
@@ -161,7 +169,6 @@ impl FsWatcher {
             &self.poll_watcher,
             self.fs.as_ref(),
             path.clone(),
-            case_insensitive,
             self.tx.clone(),
             self.pending_path_events.clone(),
         )? {
@@ -319,42 +326,85 @@ fn register_existing_path(
     poll_watcher: &Arc<OsWatcher>,
     fs: &dyn Fs,
     path: Arc<Path>,
-    case_insensitive: bool,
     tx: async_channel::Sender<()>,
     pending_path_events: Arc<Mutex<Vec<PathEvent>>>,
 ) -> anyhow::Result<Option<FsWatcherRegistration>> {
-    let os_watcher = if fs.requires_poll_watcher(path.as_ref()) {
+    let watched_path = backend_watch_path(fs, &path);
+    let case_insensitive = !fs.is_path_case_sensitive(&watched_path);
+    let os_watcher = if fs.requires_poll_watcher(watched_path.as_ref()) {
         log::info!(
             "Using poll watcher ({}ms interval) for {}",
             poll_interval().as_millis(),
-            path.display()
+            watched_path.display()
         );
-        telemetry::event!("fs_watcher_poll", path = path.display().to_string());
+        telemetry::event!("fs_watcher_poll", path = watched_path.display().to_string());
         poll_watcher
     } else {
         native_watcher
     };
-    let root_path = SanitizedPath::new_arc(path.as_ref());
-    let path_for_callback = path.clone();
-    let Some(registration_id) =
-        os_watcher.add(path, case_insensitive, move |event: &notify::Event| {
+    let watched_root = SanitizedPath::new_arc(watched_path.as_ref());
+    let watched_key = WatchKey::for_registration(&watched_root, case_insensitive);
+    let Some(registration_id) = os_watcher.add(watched_path, case_insensitive, {
+        let watched_root = watched_root.clone();
+        move |event: &notify::Event| {
             log::trace!("watcher received event: {event:?}");
             push_notify_event(
                 &tx,
                 &pending_path_events,
-                &root_path,
+                &watched_root,
                 case_insensitive,
-                path_for_callback.as_ref(),
+                path.as_ref(),
                 event,
             );
-        })?
+        }
+    })?
     else {
         return Ok(None);
     };
     Ok(Some(FsWatcherRegistration {
         id: registration_id,
         os_watcher: os_watcher.clone(),
+        watched_path: watched_root,
+        watched_key,
     }))
+}
+
+/// The path to give the backend for a watch of `path`.
+///
+/// notify keeps one watch per watched file, whatever path names it: FSEvents
+/// keys its watches by canonical path, and inotify by inode. When two spellings
+/// of one file are watched (e.g. through a symlinked directory and directly),
+/// the second watch replaces the first, so events arrive only under the second
+/// spelling, and unwatching either spelling stops the events for both. Watching
+/// the canonical path lets `OsWatcher` share one backend watch between them.
+/// Windows is excluded, as its backend opens a separate handle for each path.
+fn backend_watch_path(fs: &dyn Fs, path: &Arc<Path>) -> Arc<Path> {
+    if cfg!(target_os = "windows") || fs.is_fake() {
+        return path.clone();
+    }
+    std::fs::canonicalize(path).map_or_else(|_| path.clone(), Arc::from)
+}
+
+/// Spells `event_path`, which is `watched_root` or under it, as the same path
+/// under `requested_root`, the spelling that the caller asked to watch.
+fn path_under_requested_root(
+    event_path: &SanitizedPath,
+    watched_root: &SanitizedPath,
+    requested_root: &Path,
+) -> std::path::PathBuf {
+    if watched_root.as_path() == SanitizedPath::new(requested_root).as_path() {
+        return event_path.as_path().to_path_buf();
+    }
+    // Skip by component count rather than strip the prefix: on a
+    // case-insensitive volume, the event can spell the root in another case.
+    let mut path = requested_root.to_path_buf();
+    path.extend(
+        event_path
+            .as_path()
+            .components()
+            .skip(watched_root.as_path().components().count()),
+    );
+    path
 }
 
 #[cfg(target_os = "linux")]
@@ -645,7 +695,6 @@ async fn poll_path_until_created(
                     &poll_watcher,
                     fs.as_ref(),
                     path,
-                    case_insensitive,
                     tx,
                     pending_path_events,
                 )
@@ -714,9 +763,9 @@ fn enqueue_path_events(
 fn push_notify_event(
     tx: &smol::channel::Sender<()>,
     pending_path_events: &Arc<Mutex<Vec<PathEvent>>>,
-    root_path: &SanitizedPath,
+    watched_root: &SanitizedPath,
     case_insensitive: bool,
-    watched_root: &Path,
+    requested_root: &Path,
     event: &notify::Event,
 ) {
     let kind = match event.kind {
@@ -730,8 +779,8 @@ fn push_notify_event(
         .iter()
         .filter_map(|event_path| {
             let event_path = SanitizedPath::new(event_path);
-            path_is_under(event_path, root_path, case_insensitive).then(|| PathEvent {
-                path: event_path.as_path().to_path_buf(),
+            path_is_under(event_path, watched_root, case_insensitive).then(|| PathEvent {
+                path: path_under_requested_root(event_path, watched_root, requested_root),
                 kind,
             })
         })
@@ -743,7 +792,7 @@ fn push_notify_event(
         // the whole watched root is suspect.
         if path_events.is_empty() {
             path_events.push(PathEvent {
-                path: watched_root.to_path_buf(),
+                path: requested_root.to_path_buf(),
                 kind: Some(PathEventKind::Rescan),
             });
         } else {
@@ -2019,6 +2068,74 @@ mod tests {
                 kind: Some(PathEventKind::Created),
             }]
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn spellings_of_one_file_share_a_backend_watch(cx: &mut gpui::TestAppContext) {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root = temp_dir
+            .path()
+            .canonicalize()
+            .expect("canonicalize temp dir");
+        let real_dir = root.join("dotfiles");
+        std::fs::create_dir(&real_dir).expect("create directory");
+        let real_file = real_dir.join("settings.json");
+        std::fs::write(&real_file, "{}").expect("create file");
+        let linked_dir = root.join("config");
+        std::os::unix::fs::symlink(&real_dir, &linked_dir).expect("create symlink");
+        let linked_file = linked_dir.join("settings.json");
+
+        let backend = Arc::new(Mutex::new(FakeWatchBackend::default()));
+        let native_watcher = Arc::new(test_os_watcher(
+            OsWatcherKind::Native,
+            Some(backend.clone()),
+        ));
+        let poll_watcher = Arc::new(test_os_watcher(OsWatcherKind::Poll, Some(backend.clone())));
+        let fs: Arc<dyn Fs> = crate::RealFs::new(None, cx.executor());
+        let executor = cx.executor();
+        let os_watcher = if fs.requires_poll_watcher(&real_file) {
+            poll_watcher.clone()
+        } else {
+            native_watcher.clone()
+        };
+        let watch = |path: &Path| {
+            let (tx, _rx) = async_channel::unbounded();
+            let pending_path_events: Arc<Mutex<Vec<PathEvent>>> = Default::default();
+            let watcher = FsWatcher::new(
+                native_watcher.clone(),
+                poll_watcher.clone(),
+                fs.clone(),
+                executor.clone(),
+                tx,
+                pending_path_events.clone(),
+            );
+            watcher.add(path).expect("watch path");
+            (watcher, pending_path_events)
+        };
+        let changed_file = |path: &Path| PathEvent {
+            path: path.to_path_buf(),
+            kind: Some(PathEventKind::Changed),
+        };
+        let real_file_str = real_file.to_str().expect("UTF-8 temp path");
+
+        let (real_watcher, real_events) = watch(&real_file);
+        let (linked_watcher, linked_events) = watch(&linked_file);
+        assert_eq!(backend.lock().watch_calls, vec![real_file.clone()]);
+
+        os_watcher.dispatch(Ok(modify_event(real_file_str)));
+        assert_eq!(*real_events.lock(), vec![changed_file(&real_file)]);
+        assert_eq!(*linked_events.lock(), vec![changed_file(&linked_file)]);
+
+        drop(linked_watcher);
+        assert!(backend.lock().unwatch_calls.is_empty());
+
+        real_events.lock().clear();
+        os_watcher.dispatch(Ok(modify_event(real_file_str)));
+        assert_eq!(*real_events.lock(), vec![changed_file(&real_file)]);
+
+        drop(real_watcher);
+        assert_eq!(backend.lock().unwatch_calls, vec![real_file.clone()]);
     }
 
     #[test]
