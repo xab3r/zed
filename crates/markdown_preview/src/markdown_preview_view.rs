@@ -5,18 +5,18 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use editor::items::open_resolved_target;
-use editor::scroll::Autoscroll;
+use editor::scroll::{Autoscroll, ScrollAnimation, keyboard_scroll_animation_duration};
 use editor::{
     Editor, EditorEvent, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN, MultiBufferOffset,
     SelectionEffects,
 };
 use gpui::{
     Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Render,
+    Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Point, Render,
     Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task,
     WeakEntity, Window, point, px,
 };
@@ -77,6 +77,7 @@ pub struct MarkdownPreviewView {
     _markdown_subscription: Subscription,
     active_source_index: Option<usize>,
     scroll_handle: ScrollHandle,
+    scroll_animation: Option<PreviewScrollAnimation>,
     image_cache: Entity<RetainAllImageCache>,
     base_directory: Option<PathBuf>,
     pending_update_task: Option<Task<Result<()>>>,
@@ -90,6 +91,28 @@ pub struct MarkdownPreviewView {
     /// background parse is in flight. Tracked so matches can be invalidated once it lands.
     markdown_parse_pending: bool,
     nav_history: Option<ItemNavHistory>,
+}
+
+/// A keyboard scroll that moves the preview to `destination` with the editor scroll animation.
+/// The `ScrollHandle` holds the position in transit, and `render` writes the next position to
+/// it on each frame.
+struct PreviewScrollAnimation {
+    destination: Point<Pixels>,
+    animation: ScrollAnimation,
+    /// The mouse wheel, the scrollbar and the markdown autoscroll write to the scroll handle
+    /// directly. When the handle holds a different offset than the one that the animation wrote
+    /// last, one of them moved the preview, and the animation must stop.
+    applied_offset: Point<Pixels>,
+}
+
+impl PreviewScrollAnimation {
+    fn offset_at(&self, now: Instant) -> Option<Point<Pixels>> {
+        let offset = self.animation.offset_at(now)?;
+        Some(point(
+            self.destination.x + px(offset.x as f32),
+            self.destination.y + px(offset.y as f32),
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -428,6 +451,7 @@ impl MarkdownPreviewView {
                 markdown,
                 active_source_index: None,
                 scroll_handle: ScrollHandle::new(),
+                scroll_animation: None,
                 image_cache: RetainAllImageCache::new(cx),
                 base_directory: None,
                 pending_update_task: None,
@@ -916,10 +940,78 @@ impl MarkdownPreviewView {
         }
     }
 
-    fn scroll_by_amount(&self, distance: Pixels) {
-        let offset = self.scroll_handle.offset();
-        self.scroll_handle
-            .set_offset(point(offset.x, offset.y - distance));
+    fn running_scroll_animation(&self) -> Option<&PreviewScrollAnimation> {
+        self.scroll_animation
+            .as_ref()
+            .filter(|animation| animation.applied_offset == self.scroll_handle.offset())
+    }
+
+    fn scroll_by_amount(&mut self, distance: Pixels, cx: &mut Context<Self>) {
+        // During an animation, a scroll starts from the destination, so that fast key presses
+        // add up.
+        let offset = match self.running_scroll_animation() {
+            Some(animation) => animation.destination,
+            None => self.scroll_handle.offset(),
+        };
+        self.scroll_to_offset(point(offset.x, offset.y - distance), cx);
+    }
+
+    fn scroll_to_offset(&mut self, destination: Point<Pixels>, cx: &mut Context<Self>) {
+        // The scroll container clamps the offset that it draws. An animation to a destination
+        // out of that range would stop with a jump.
+        let max_offset = self.scroll_handle.max_offset();
+        let destination = point(
+            destination.x,
+            destination.y.clamp(-max_offset.y, Pixels::ZERO),
+        );
+        let now = cx.background_executor().now();
+        let visible_offset = match self.running_scroll_animation() {
+            Some(animation) => animation.offset_at(now).unwrap_or(animation.destination),
+            None => self.scroll_handle.offset(),
+        };
+        match keyboard_scroll_animation_duration(cx) {
+            Some(duration) if visible_offset != destination => {
+                let start_offset = visible_offset - destination;
+                self.scroll_animation = Some(PreviewScrollAnimation {
+                    destination,
+                    animation: ScrollAnimation::new(
+                        point(f64::from(start_offset.x), f64::from(start_offset.y)),
+                        now,
+                        duration,
+                    ),
+                    applied_offset: self.scroll_handle.offset(),
+                });
+            }
+            _ => {
+                self.scroll_animation = None;
+                self.scroll_handle.set_offset(destination);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Writes the position in transit of the scroll animation to the scroll handle. This must
+    /// run before the layout of the scroll container, which reads the offset from the handle.
+    fn apply_scroll_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(animation) = self.running_scroll_animation() else {
+            self.scroll_animation = None;
+            return;
+        };
+        let destination = animation.destination;
+        let offset = animation.offset_at(cx.background_executor().now());
+        match offset {
+            Some(offset) => {
+                self.scroll_handle.set_offset(offset);
+                if let Some(animation) = self.scroll_animation.as_mut() {
+                    animation.applied_offset = offset;
+                }
+                window.request_animation_frame();
+            }
+            None => {
+                self.scroll_handle.set_offset(destination);
+                self.scroll_animation = None;
+            }
+        }
     }
 
     fn scroll_page_up(&mut self, _: &ScrollPageUp, _window: &mut Window, cx: &mut Context<Self>) {
@@ -928,8 +1020,7 @@ impl MarkdownPreviewView {
             return;
         }
 
-        self.scroll_by_amount(-viewport_height);
-        cx.notify();
+        self.scroll_by_amount(-viewport_height, cx);
     }
 
     fn scroll_page_down(
@@ -943,8 +1034,7 @@ impl MarkdownPreviewView {
             return;
         }
 
-        self.scroll_by_amount(viewport_height);
-        cx.notify();
+        self.scroll_by_amount(viewport_height, cx);
     }
 
     fn scroll_up(&mut self, _: &ScrollUp, window: &mut Window, cx: &mut Context<Self>) {
@@ -956,14 +1046,13 @@ impl MarkdownPreviewView {
             // Scroll no more than the rough equivalent of a large headline
             let max_height = window.rem_size() * 2;
             let scroll_height = min(item_height, max_height);
-            self.scroll_by_amount(-scroll_height);
+            self.scroll_by_amount(-scroll_height, cx);
         } else {
             let scroll_height = self.line_scroll_amount(cx);
             if !scroll_height.is_zero() {
-                self.scroll_by_amount(-scroll_height);
+                self.scroll_by_amount(-scroll_height, cx);
             }
         }
-        cx.notify();
     }
 
     fn scroll_down(&mut self, _: &ScrollDown, window: &mut Window, cx: &mut Context<Self>) {
@@ -975,14 +1064,13 @@ impl MarkdownPreviewView {
             // Scroll no more than the rough equivalent of a large headline
             let max_height = window.rem_size() * 2;
             let scroll_height = min(item_height, max_height);
-            self.scroll_by_amount(scroll_height);
+            self.scroll_by_amount(scroll_height, cx);
         } else {
             let scroll_height = self.line_scroll_amount(cx);
             if !scroll_height.is_zero() {
-                self.scroll_by_amount(scroll_height);
+                self.scroll_by_amount(scroll_height, cx);
             }
         }
-        cx.notify();
     }
 
     fn scroll_up_by_item(
@@ -995,9 +1083,8 @@ impl MarkdownPreviewView {
             .scroll_handle
             .bounds_for_item(self.scroll_handle.top_item())
         {
-            self.scroll_by_amount(-bounds.size.height);
+            self.scroll_by_amount(-bounds.size.height, cx);
         }
-        cx.notify();
     }
 
     fn scroll_down_by_item(
@@ -1010,14 +1097,13 @@ impl MarkdownPreviewView {
             .scroll_handle
             .bounds_for_item(self.scroll_handle.top_item())
         {
-            self.scroll_by_amount(bounds.size.height);
+            self.scroll_by_amount(bounds.size.height, cx);
         }
-        cx.notify();
     }
 
     fn scroll_to_top(&mut self, _: &ScrollToTop, _window: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_handle.scroll_to_item(0);
-        cx.notify();
+        let offset = self.scroll_handle.offset();
+        self.scroll_to_offset(point(offset.x, Pixels::ZERO), cx);
     }
 
     fn scroll_to_bottom(
@@ -1026,8 +1112,9 @@ impl MarkdownPreviewView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.scroll_handle.scroll_to_bottom();
-        cx.notify();
+        let offset = self.scroll_handle.offset();
+        let max_offset = self.scroll_handle.max_offset();
+        self.scroll_to_offset(point(offset.x, -max_offset.y), cx);
     }
 
     fn close_and_return_to_editor(
@@ -1993,6 +2080,7 @@ impl Item for MarkdownPreviewView {
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_scroll_animation(window, cx);
         let theme = self.resolve_preview_theme(cx);
         let bg_color = theme.colors().editor_background;
         let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
@@ -2422,6 +2510,7 @@ mod tests {
     use crate::markdown_preview_view::Resource;
     use crate::markdown_preview_view::resolve_preview_image;
     use crate::markdown_preview_view::resolve_project_path_for_preview_image;
+    use crate::{ScrollPageDown, ScrollToBottom, ScrollToTop};
     use buffer_diff::BufferDiff;
     use editor::Editor;
     use editor::items::open_resolved_target;
@@ -4685,6 +4774,148 @@ mod tests {
                 .map(|coordinate| px(coordinate.as_f32() / scale_factor))
         });
         assert_thumb_interaction(visual_cx, table_thumb_bounds);
+    }
+
+    fn set_scroll_speed(cx: &mut App, scroll_speed: f32) {
+        settings::SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.editor.scroll_speed = Some(scroll_speed);
+            });
+        });
+    }
+
+    async fn open_scrollable_preview(
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<MultiWorkspace>, Entity<MarkdownPreviewView>) {
+        let contents = (0..200)
+            .map(|index| format!("Paragraph {index}\n\n"))
+            .collect::<String>();
+        let (multi_workspace, _) = open_markdown_file(cx, "long.md", &contents).await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+        (multi_workspace, preview)
+    }
+
+    fn draw_preview_scroll_top(
+        cx: &mut VisualTestContext,
+        preview: &Entity<MarkdownPreviewView>,
+    ) -> gpui::Pixels {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        preview.read_with(cx, |preview, _| preview.scroll_handle.offset().y)
+    }
+
+    #[gpui::test]
+    async fn keyboard_scroll_of_preview_is_instant_by_default(cx: &mut TestAppContext) {
+        let (multi_workspace, preview) = open_scrollable_preview(cx).await;
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        assert_eq!(draw_preview_scroll_top(cx, &preview), px(0.));
+        let viewport_height =
+            preview.read_with(cx, |preview, _| preview.scroll_handle.bounds().size.height);
+        assert!(viewport_height > px(0.));
+
+        preview.update_in(cx, |preview, window, cx| {
+            preview.scroll_page_down(&ScrollPageDown, window, cx);
+        });
+        assert!(preview.read_with(cx, |preview, _| preview.scroll_animation.is_none()));
+        assert_eq!(draw_preview_scroll_top(cx, &preview), viewport_height * -1.);
+    }
+
+    #[gpui::test]
+    async fn keyboard_scroll_of_preview_is_animated(cx: &mut TestAppContext) {
+        let (multi_workspace, preview) = open_scrollable_preview(cx).await;
+        // A value of 1 makes the animation last 200 ms.
+        cx.update(|cx| set_scroll_speed(cx, 1.));
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        assert_eq!(draw_preview_scroll_top(cx, &preview), px(0.));
+        let (viewport_height, max_scroll_top) = preview.read_with(cx, |preview, _| {
+            (
+                preview.scroll_handle.bounds().size.height,
+                preview.scroll_handle.max_offset().y,
+            )
+        });
+        assert!(
+            viewport_height > px(0.) && max_scroll_top > viewport_height * 3.,
+            "the document must be longer than three pages, but the viewport height is \
+             {viewport_height:?} and the maximum scroll is {max_scroll_top:?}"
+        );
+
+        preview.update_in(cx, |preview, window, cx| {
+            preview.scroll_page_down(&ScrollPageDown, window, cx);
+            preview.scroll_page_down(&ScrollPageDown, window, cx);
+        });
+        let destination = viewport_height * -2.;
+        assert_eq!(
+            draw_preview_scroll_top(cx, &preview),
+            px(0.),
+            "the frame that starts the animation must draw the old position"
+        );
+        cx.executor().advance_clock(Duration::from_millis(100));
+        // At half of the duration, the ease-out curve leaves one eighth of the distance.
+        let scroll_top_in_transit = draw_preview_scroll_top(cx, &preview);
+        let expected_scroll_top = destination * 0.875;
+        assert!(
+            (scroll_top_in_transit - expected_scroll_top).abs() < px(0.01),
+            "two page scrolls in one frame must become one animation, but the scroll top is \
+             {scroll_top_in_transit:?} and the expected value is {expected_scroll_top:?}"
+        );
+        cx.executor().advance_clock(Duration::from_millis(100));
+        assert_eq!(draw_preview_scroll_top(cx, &preview), destination);
+        assert!(preview.read_with(cx, |preview, _| preview.scroll_animation.is_none()));
+
+        preview.update_in(cx, |preview, window, cx| {
+            preview.scroll_to_bottom(&ScrollToBottom, window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        let scroll_top_in_transit = draw_preview_scroll_top(cx, &preview);
+        assert!(scroll_top_in_transit < destination && scroll_top_in_transit > -max_scroll_top);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        assert_eq!(draw_preview_scroll_top(cx, &preview), -max_scroll_top);
+
+        preview.update_in(cx, |preview, window, cx| {
+            preview.scroll_to_top(&ScrollToTop, window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        let scroll_top_in_transit = draw_preview_scroll_top(cx, &preview);
+        assert!(scroll_top_in_transit < px(0.) && scroll_top_in_transit > -max_scroll_top);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        assert_eq!(draw_preview_scroll_top(cx, &preview), px(0.));
+    }
+
+    #[gpui::test]
+    async fn mouse_wheel_stops_preview_scroll_animation(cx: &mut TestAppContext) {
+        let (multi_workspace, preview) = open_scrollable_preview(cx).await;
+        cx.update(|cx| set_scroll_speed(cx, 1.));
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        assert_eq!(draw_preview_scroll_top(cx, &preview), px(0.));
+
+        preview.update_in(cx, |preview, window, cx| {
+            preview.scroll_page_down(&ScrollPageDown, window, cx);
+        });
+        assert_eq!(draw_preview_scroll_top(cx, &preview), px(0.));
+        cx.executor().advance_clock(Duration::from_millis(100));
+        let scroll_top_in_transit = draw_preview_scroll_top(cx, &preview);
+        assert!(scroll_top_in_transit < px(0.));
+
+        let preview_center =
+            preview.read_with(cx, |preview, _| preview.scroll_handle.bounds().center());
+        cx.simulate_mouse_move(preview_center, None, Modifiers::default());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: preview_center,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-10.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(
+            draw_preview_scroll_top(cx, &preview),
+            scroll_top_in_transit - px(10.),
+            "the mouse wheel must stop the animation at the position that it scrolled to"
+        );
+        assert!(preview.read_with(cx, |preview, _| preview.scroll_animation.is_none()));
     }
 
     async fn open_markdown_file(

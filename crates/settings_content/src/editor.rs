@@ -110,7 +110,8 @@ pub struct EditorSettingsContent {
     /// Default: 4.0
     #[serde(serialize_with = "crate::serialize_optional_f32_with_two_decimal_places")]
     pub fast_scroll_sensitivity: Option<f32>,
-    /// Time multiplier of the scroll animation for keyboard scrolling in the editor.
+    /// Time multiplier of the scroll animation for keyboard scrolling in the editor
+    /// and in the Markdown preview.
     /// The animation lasts 200 ms multiplied by this value, for all scroll distances.
     /// A lower value makes the scroll faster, and a value of 0 makes the scroll
     /// instant, with no animation. Mouse wheel and trackpad scrolling do not use

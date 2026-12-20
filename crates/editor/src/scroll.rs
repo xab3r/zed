@@ -76,7 +76,21 @@ pub struct ScrollAnimation {
 }
 
 impl ScrollAnimation {
-    fn offset_at(&self, now: Instant) -> Option<gpui::Point<ScrollOffset>> {
+    pub fn new(
+        start_offset: gpui::Point<ScrollOffset>,
+        started_at: Instant,
+        duration: Duration,
+    ) -> Self {
+        Self {
+            start_offset,
+            started_at,
+            duration,
+        }
+    }
+
+    /// Returns the distance from the destination of the scroll to the position at `now`, or
+    /// `None` when the animation is finished.
+    pub fn offset_at(&self, now: Instant) -> Option<gpui::Point<ScrollOffset>> {
         let elapsed = now.saturating_duration_since(self.started_at);
         if elapsed >= self.duration {
             return None;
@@ -85,6 +99,19 @@ impl ScrollAnimation {
         let remaining = remaining * remaining * remaining;
         Some(self.start_offset.map(|offset| offset * remaining))
     }
+}
+
+/// Returns the duration of the keyboard scroll animation that the `scroll_speed` setting
+/// gives, or `None` when keyboard scrolls must not be animated.
+pub fn keyboard_scroll_animation_duration(cx: &App) -> Option<Duration> {
+    if cx.reduce_motion() {
+        return None;
+    }
+    let scroll_speed = f64::from(EditorSettings::get_global(cx).scroll_speed);
+    if scroll_speed <= 0. {
+        return None;
+    }
+    Duration::try_from_secs_f64(SCROLL_ANIMATION_BASE_DURATION.as_secs_f64() * scroll_speed).ok()
 }
 
 /// In the split diff view, the two sides share a ScrollAnchor using this struct.
@@ -848,18 +875,10 @@ impl Editor {
     /// Returns the duration of the keyboard scroll animation, or `None` when a scroll of this
     /// editor must not be animated.
     fn scroll_animation_duration(&self, cx: &App) -> Option<Duration> {
-        if !self.mode.is_full()
-            || !self.scroll_manager.scroll_position_presented
-            || cx.reduce_motion()
-        {
+        if !self.mode.is_full() || !self.scroll_manager.scroll_position_presented {
             return None;
         }
-        let scroll_speed = f64::from(EditorSettings::get_global(cx).scroll_speed);
-        if scroll_speed <= 0. {
-            return None;
-        }
-        Duration::try_from_secs_f64(SCROLL_ANIMATION_BASE_DURATION.as_secs_f64() * scroll_speed)
-            .ok()
+        keyboard_scroll_animation_duration(cx)
     }
 
     pub fn scroll_position(&self, cx: &mut Context<Self>) -> gpui::Point<ScrollOffset> {

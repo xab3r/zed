@@ -5082,7 +5082,7 @@ Positive `float` values
 
 ### Scroll Speed
 
-- Description: Time multiplier of the scroll animation for keyboard scrolling in the editor. The animation lasts 200 ms multiplied by this value, for all scroll distances. A lower value makes the scroll faster, and a higher value makes it slower. A value of `0` makes the scroll instant, with no animation. Mouse wheel and trackpad scrolling do not use this setting.
+- Description: Time multiplier of the scroll animation for keyboard scrolling in the editor and in the Markdown preview. The animation lasts 200 ms multiplied by this value, for all scroll distances. A lower value makes the scroll faster, and a higher value makes it slower. A value of `0` makes the scroll instant, with no animation. Mouse wheel and trackpad scrolling do not use this setting.
 - Setting: `scroll_speed`
 - Default: `0.0`
 
